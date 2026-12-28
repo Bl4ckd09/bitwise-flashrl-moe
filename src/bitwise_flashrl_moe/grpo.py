@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import math
+import re
+from typing import Sequence
+
+
+def extract_boxed(text: str) -> str | None:
+    """Extract the last \\boxed{...} expression, supporting nested braces."""
+    idx = text.rfind("\\boxed{")
+    if idx != -1:
+        start = idx + len("\\boxed{")
+        depth = 1
+        pos = start
+        while pos < len(text) and depth > 0:
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            pos += 1
+        if depth == 0:
+            return text[start : pos - 1].strip()
+
+    # Fallback for GSM8K "#### <answer>" format
+    m = re.findall(r"####\s*([^\n]+)", text)
+    if m:
+        return m[-1].strip()
+    return None
+
+
+def normalize_answer(ans: str | None) -> str:
+    if ans is None:
+        return ""
+    s = ans.strip()
+    s = s.replace("$", "").replace(",", "").replace(" ", "")
+    s = s.rstrip(".")
+    # Strip outer \text{...}
+    if s.startswith("\\text{") and s.endswith("}"):
+        s = s[len("\\text{") : -1]
+    # Normalize \frac{a}{b} -> a/b
+    frac = re.fullmatch(r"\\d?frac\{(-?\d+)\}\{(-?\d+)\}", s)
+    if frac:
+        s = f"{frac.group(1)}/{frac.group(2)}"
+    # Normalize integer-valued decimals like "66.0" -> "66"
+    if re.fullmatch(r"-?\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    return s
+
+
+def math_reward(completion: str, gold: str, format_bonus: float = 0.0) -> float:
+    """Binary verifiable math reward with optional small format bonus."""
+    pred = extract_boxed(completion)
+    if pred is None:
+        return 0.0
+    if normalize_answer(pred) == normalize_answer(gold):
+        return 1.0
+    return format_bonus
+
+
+def compute_group_advantages(
+    rewards: Sequence[float],
+    group_size: int,
+    eps: float = 1e-8,
+) -> list[float]:
+    """GRPO group-relative z-score advantages.
+
+    Groups with zero reward variance get 0.0 advantage (no noisy gradient).
+    """
+    if group_size <= 0:
+        raise ValueError("group_size must be positive.")
+    if len(rewards) % group_size != 0:
+        raise ValueError(
+            f"len(rewards)={len(rewards)} must be divisible by group_size={group_size}"
+        )
+
+    advantages: list[float] = []
+    for start in range(0, len(rewards), group_size):
+        grp = [float(r) for r in rewards[start : start + group_size]]
+        mean = sum(grp) / group_size
+        var = sum((r - mean) ** 2 for r in grp) / group_size
+        std = math.sqrt(var)
+        if std < eps:
+            advantages.extend([0.0] * group_size)
+        else:
+            advantages.extend([(r - mean) / (std + eps) for r in grp])
+    return advantages
+
+
+def grpo_tis_loss_torch(
+    logp_train,
+    logp_rollout,
+    advantages,
+    mask,
+    tis_clip: float | None = 2.0,
+    logp_ref=None,
+    kl_beta: float = 0.0,
+):
+    """Differentiable PyTorch GRPO loss with FlashRL Token-level Importance Sampling.
+
+    Uses stop-gradient importance weights:
+        w_t = clamp(exp(logp_train.detach() - logp_rollout), max=tis_clip)
+        L_pg = -sum(w_t * A_t * logp_train * mask) / sum(mask)
+
+    When logp_train == logp_rollout (Bitwise RL, KL=0), w_t == 1.0 identically.
+    When FP8 rollout introduces mismatch, tis_clip bounds gradient spikes.
+    """
+    import torch
+
+    diff = (logp_train.detach() - logp_rollout).clamp(-20.0, 20.0)
+    is_ratio = torch.exp(diff)
+    if tis_clip is not None:
+        clipped = (is_ratio > tis_clip).to(mask.dtype)
+        weights = is_ratio.clamp(max=tis_clip)
+    else:
+        clipped = torch.zeros_like(mask)
+        weights = is_ratio
+
+    denom = mask.sum().clamp(min=1.0)
+    pg_loss = -(weights * advantages * logp_train * mask).sum() / denom
+
+    kl_loss = torch.zeros((), device=logp_train.device, dtype=logp_train.dtype)
+    if kl_beta > 0.0 and logp_ref is not None:
+        ref_diff = (logp_ref - logp_train).clamp(-20.0, 20.0)
+        k3 = torch.exp(ref_diff) - ref_diff - 1.0
+        kl_loss = (k3 * mask).sum() / denom
+
+    total_loss = pg_loss + kl_beta * kl_loss
+    metrics = {
+        "pg_loss": float(pg_loss.detach().item()),
+        "kl_loss": float(kl_loss.detach().item()),
+        "tis_clip_frac": float((clipped * mask).sum().item() / denom.item()),
+        "mean_is_ratio": float((is_ratio * mask).sum().item() / denom.item()),
+        "max_is_ratio": float((is_ratio * mask).max().item()),
+    }
+    return total_loss, metrics

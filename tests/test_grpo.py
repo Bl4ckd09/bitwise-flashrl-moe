@@ -1,0 +1,81 @@
+import pytest
+import torch
+
+from bitwise_flashrl_moe.grpo import (
+    compute_group_advantages,
+    extract_boxed,
+    grpo_tis_loss_torch,
+    math_reward,
+    normalize_answer,
+)
+
+
+def test_extract_boxed_nested_and_last() -> None:
+    text = "First \\boxed{10}, wait actually \\boxed{\\frac{1}{9}}."
+    assert extract_boxed(text) == "\\frac{1}{9}"
+    assert normalize_answer(extract_boxed(text)) == "1/9"
+
+
+def test_extract_gsm8k_fallback() -> None:
+    text = "Step 1... Therefore\n#### 1,250"
+    assert extract_boxed(text) == "1,250"
+    assert normalize_answer(extract_boxed(text)) == "1250"
+
+
+def test_normalize_answer_text_and_decimal() -> None:
+    assert normalize_answer("\\text{66}") == "66"
+    assert normalize_answer("$1,250.0$") == "1250"
+    assert normalize_answer(None) == ""
+
+
+def test_math_reward_scoring() -> None:
+    assert math_reward("Final: \\boxed{66.0}", "66") == 1.0
+    assert math_reward("Final: \\boxed{65}", "66", format_bonus=0.1) == 0.1
+    assert math_reward("No box here", "66", format_bonus=0.1) == 0.0
+
+
+def test_group_advantages_zero_variance_safe() -> None:
+    adv = compute_group_advantages([1.0, 1.0, 0.0, 1.0], group_size=2)
+    assert adv[0] == 0.0
+    assert adv[1] == 0.0
+    assert adv[2] == pytest.approx(-1.0)
+    assert adv[3] == pytest.approx(1.0)
+
+
+def test_group_advantages_invalid_size() -> None:
+    with pytest.raises(ValueError):
+        compute_group_advantages([1.0, 0.0, 1.0], group_size=2)
+
+
+def test_grpo_tis_kl0_ratio_one() -> None:
+    logp = torch.tensor([-0.5, -1.2, -0.3], dtype=torch.float32)
+    adv = torch.tensor([1.0, -1.0, 0.5], dtype=torch.float32)
+    mask = torch.ones(3, dtype=torch.float32)
+    loss, metrics = grpo_tis_loss_torch(logp, logp.clone(), adv, mask, tis_clip=2.0)
+    assert metrics["mean_is_ratio"] == pytest.approx(1.0)
+    assert metrics["max_is_ratio"] == pytest.approx(1.0)
+    assert metrics["tis_clip_frac"] == 0.0
+    expected = float((-(adv * logp * mask).sum() / mask.sum()).item())
+    assert float(loss.item()) == pytest.approx(expected)
+
+
+def test_grpo_tis_clip_none_and_clipped() -> None:
+    logp_train = torch.tensor([0.0, 0.0], dtype=torch.float32)
+    logp_rollout = torch.tensor([-2.0, -2.0], dtype=torch.float32)
+    adv = torch.tensor([1.0, 1.0], dtype=torch.float32)
+    mask = torch.ones(2, dtype=torch.float32)
+    raw_ratio = float(torch.exp(torch.tensor(2.0)).item())
+
+    _, unclipped = grpo_tis_loss_torch(
+        logp_train, logp_rollout, adv, mask, tis_clip=None
+    )
+    assert unclipped["tis_clip_frac"] == 0.0
+    assert unclipped["mean_is_ratio"] == pytest.approx(raw_ratio)
+    assert unclipped["max_is_ratio"] == pytest.approx(raw_ratio)
+
+    _, clipped = grpo_tis_loss_torch(
+        logp_train, logp_rollout, adv, mask, tis_clip=2.0
+    )
+    assert clipped["tis_clip_frac"] == pytest.approx(1.0)
+    assert clipped["mean_is_ratio"] == pytest.approx(raw_ratio)
+    assert clipped["max_is_ratio"] == pytest.approx(raw_ratio)

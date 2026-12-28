@@ -1,0 +1,395 @@
+"""Modal 1x H200 runner for Qwen3-30B-A3B MoE mismatch and expert-flip audit.
+
+Pinned to `cursorhackathon` via `.modal-profile`.
+Run with:
+  modal-pick run modal_app.py --mode baseline
+  modal-pick run modal_app.py --mode bitwise
+  modal-pick run modal_app.py --mode flashrl_fp8
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import modal
+
+ROOT = Path(__file__).resolve().parent
+DATA_VOL = modal.Volume.from_name("bitwise-flashrl-moe", create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git")
+    .pip_install(
+        "vllm>=0.8.5",
+        "transformers>=4.51.0",
+        "peft>=0.15.0",
+        "accelerate>=1.6.0",
+        "huggingface-hub>=0.30.0",
+        "datasets>=3.0.0",
+    )
+    .env({"HF_HOME": "/data/hf_cache", "PYTHONPATH": "/app/src"})
+    .add_local_dir(ROOT / "src", "/app/src")
+    .add_local_file(ROOT / "scripts/check_moe_mismatch.py", "/app/scripts/check_moe_mismatch.py")
+    .add_local_file(ROOT / "scripts/verify_bitwise_moe.py", "/app/scripts/verify_bitwise_moe.py")
+    .add_local_file(ROOT / "scripts/train_grpo_moe.py", "/app/scripts/train_grpo_moe.py")
+    .add_local_file(ROOT / "scripts/eval_moe_bf16.py", "/app/scripts/eval_moe_bf16.py")
+    .add_local_file(ROOT / "scripts/bench_moe_speedup.py", "/app/scripts/bench_moe_speedup.py")
+    .add_local_file(ROOT / "scripts/verify_expert_lora.py", "/app/scripts/verify_expert_lora.py")
+    .add_local_file(ROOT / "prompts_math.json", "/app/prompts_math.json")
+)
+
+app = modal.App("bitwise-flashrl-moe")
+
+
+@app.function(
+    image=image,
+    gpu="H200",
+    volumes={"/data": DATA_VOL},
+    timeout=1800,
+    retries=0,
+)
+def run_moe_audit(
+    model: str = "Qwen/Qwen3-30B-A3B",
+    mode: str = "baseline",
+    max_tokens: int = 256,
+) -> dict:
+    slug = model.rstrip("/").split("/")[-1].lower()
+    out_path = Path("/data/results") / f"moe_audit_{slug}_{mode}.json"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(
+        [
+            "python",
+            "/app/scripts/check_moe_mismatch.py",
+            "--model",
+            model,
+            "--mode",
+            mode,
+            "--prompts",
+            "/app/prompts_math.json",
+            "--max-tokens",
+            str(max_tokens),
+            "--out",
+            str(out_path),
+        ],
+        check=True,
+        env=env,
+    )
+    DATA_VOL.commit()
+    return json.loads(out_path.read_text())
+
+
+@app.function(image=image, timeout=120)
+def inspect_moe_sources() -> str:
+    import inspect
+    import vllm.model_executor.layers.fused_moe.fused_moe as fmoe_fn
+    import vllm.model_executor.layers.fused_moe.router.fused_topk_router as ftr
+    import vllm.model_executor.models.qwen3_moe as q3m
+
+    lines = [
+        "=== fused_experts sig ===",
+        str(inspect.signature(fmoe_fn.fused_experts)),
+        "=== FusedTopKRouter ===",
+        inspect.getsource(ftr.FusedTopKRouter)[:2500],
+        "=== GateLinear.__init__ ===",
+        inspect.getsource(q3m.GateLinear.__init__)[:2500],
+    ]
+    return "\n".join(lines)
+
+
+@app.function(
+    image=image,
+    gpu="H200",
+    volumes={"/data": DATA_VOL},
+    timeout=1800,
+    retries=0,
+)
+def run_verify_bitwise(
+    model: str = "Qwen/Qwen3-30B-A3B",
+    max_tokens: int = 256,
+) -> dict:
+    slug = model.rstrip("/").split("/")[-1].lower()
+    out_path = Path("/data/results") / f"verify_bitwise_{slug}.json"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(
+        [
+            "python",
+            "/app/scripts/verify_bitwise_moe.py",
+            "--model",
+            model,
+            "--prompts",
+            "/app/prompts_math.json",
+            "--max-tokens",
+            str(max_tokens),
+            "--out",
+            str(out_path),
+        ],
+        check=True,
+        env=env,
+    )
+    DATA_VOL.commit()
+    return json.loads(out_path.read_text())
+
+
+@app.function(
+    image=image,
+    gpu="H200",
+    memory=196608,
+    volumes={"/data": DATA_VOL},
+    timeout=7200,
+    retries=0,
+)
+def run_grpo_moe(
+    model: str = "Qwen/Qwen3-30B-A3B",
+    mode: str = "bitwise",
+    steps: int = 3,
+    max_tokens: int = 256,
+    eval_samples: int = 0,
+    group_size: int = 4,
+    prompts_per_step: int = 2,
+    tis_clip: float = 2.0,
+    lr: float = 2e-5,
+    seed: int = 42,
+    lora_rank: int = 32,
+    router_lora_rank: int = 8,
+    expert_lora_rank: int = 0,
+    prompts_file: str = "",
+    ckpt_dir: str = "/data/checkpoints",
+) -> dict:
+    slug = model.rstrip("/").split("/")[-1].lower()
+    out_dir = Path("/data/results")
+    cmd = [
+        "python",
+        "/app/scripts/train_grpo_moe.py",
+        "--model",
+        model,
+        "--mode",
+        mode,
+        "--steps",
+        str(steps),
+        "--max-tokens",
+        str(max_tokens),
+        "--eval-samples",
+        str(eval_samples),
+        "--group-size",
+        str(group_size),
+        "--prompts-per-step",
+        str(prompts_per_step),
+        "--tis-clip",
+        str(tis_clip),
+        "--lr",
+        str(lr),
+        "--seed",
+        str(seed),
+        "--lora-rank",
+        str(lora_rank),
+        "--router-lora-rank",
+        str(router_lora_rank),
+        "--expert-lora-rank",
+        str(expert_lora_rank),
+        "--out-dir",
+        str(out_dir),
+        "--save-lora-path",
+        f"{ckpt_dir}/{slug}_{mode}_s{seed}.pt",
+    ]
+    if prompts_file:
+        cmd.extend(["--prompts", prompts_file])
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    Path(ckpt_dir).mkdir(parents=True, exist_ok=True)
+    subprocess.run(cmd, check=True, env=env)
+    DATA_VOL.commit()
+    summary_path = out_dir / f"grpo_moe_{slug}_{mode}_s{seed}_summary.json"
+    return json.loads(summary_path.read_text())
+
+
+@app.function(
+    image=image,
+    gpu="H200",
+    memory=196608,
+    volumes={"/data": DATA_VOL},
+    timeout=3600,
+    retries=0,
+)
+def run_eval_moe_bf16(
+    model: str = "Qwen/Qwen3-30B-A3B",
+    eval_samples: int = 150,
+    max_tokens: int = 1024,
+    checkpoint_dir: str = "/data/checkpoints",
+) -> dict:
+    out_path = Path("/data/results") / "eval_bf16_math500_summary.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(
+        [
+            "python",
+            "/app/scripts/eval_moe_bf16.py",
+            "--model",
+            model,
+            "--checkpoint-dir",
+            checkpoint_dir,
+            "--eval-samples",
+            str(eval_samples),
+            "--max-tokens",
+            str(max_tokens),
+            "--out",
+            str(out_path),
+        ],
+        check=True,
+        env=env,
+    )
+    DATA_VOL.commit()
+    return json.loads(out_path.read_text())
+
+
+@app.function(
+    image=image,
+    gpu="H200",
+    memory=131072,
+    volumes={"/data": DATA_VOL},
+    timeout=1800,
+    retries=0,
+)
+def run_bench_speedup(model: str = "Qwen/Qwen3-30B-A3B") -> dict:
+    out_path = Path("/data/results") / "bench_moe_speedup.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(
+        [
+            "python",
+            "/app/scripts/bench_moe_speedup.py",
+            "--model",
+            model,
+            "--prompts",
+            "/app/prompts_math.json",
+            "--out",
+            str(out_path),
+        ],
+        check=True,
+        env=env,
+    )
+    DATA_VOL.commit()
+    return json.loads(out_path.read_text())
+
+
+@app.function(
+    image=image,
+    gpu="H200",
+    volumes={"/data": DATA_VOL},
+    timeout=900,
+    retries=0,
+)
+def run_verify_expert_lora() -> None:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(["python", "/app/scripts/verify_expert_lora.py"], check=True, env=env)
+
+
+@app.local_entrypoint()
+def main(
+    model: str = "Qwen/Qwen3-30B-A3B",
+    mode: str = "baseline",
+    max_tokens: int = 256,
+    inspect_sources: bool = False,
+    verify_bitwise: bool = False,
+    train_grpo: bool = False,
+    grpo_mode: str = "bitwise",
+    steps: int = 3,
+    eval_samples: int = 0,
+    group_size: int = 4,
+    prompts_per_step: int = 2,
+    tis_clip: float = 2.0,
+    lr: float = 2e-5,
+    seed: int = 42,
+    lora_rank: int = 32,
+    router_lora_rank: int = 8,
+    expert_lora_rank: int = 0,
+    prompts_file: str = "",
+    ckpt_dir: str = "/data/checkpoints",
+    eval_bf16: bool = False,
+    bench_speedup: bool = False,
+    verify_expert_lora: bool = False,
+    out_tag: str = "",
+) -> None:
+    if inspect_sources:
+        print(inspect_moe_sources.remote())
+        return
+    if verify_expert_lora:
+        run_verify_expert_lora.remote()
+        return
+    if bench_speedup:
+        report = run_bench_speedup.remote(model=model)
+        local_out = ROOT / "results" / "bench_moe_speedup.json"
+        local_out.parent.mkdir(parents=True, exist_ok=True)
+        local_out.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Saved report to {local_out}")
+        print(json.dumps(report, indent=2))
+        return
+    if verify_bitwise:
+        report = run_verify_bitwise.remote(model=model, max_tokens=max_tokens)
+        slug = model.rstrip("/").split("/")[-1].lower()
+        local_out = ROOT / "results" / f"verify_bitwise_{slug}.json"
+        local_out.parent.mkdir(parents=True, exist_ok=True)
+        local_out.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Saved report to {local_out}")
+        print(json.dumps(report, indent=2))
+        return
+    if train_grpo:
+        remote_prompts = prompts_file
+        if prompts_file and Path(prompts_file).name == "prompts_math.json":
+            remote_prompts = "/app/prompts_math.json"
+        report = run_grpo_moe.remote(
+            model=model,
+            mode=grpo_mode,
+            steps=steps,
+            max_tokens=max_tokens,
+            eval_samples=eval_samples,
+            group_size=group_size,
+            prompts_per_step=prompts_per_step,
+            tis_clip=tis_clip,
+            lr=lr,
+            seed=seed,
+            lora_rank=lora_rank,
+            router_lora_rank=router_lora_rank,
+            expert_lora_rank=expert_lora_rank,
+            prompts_file=remote_prompts,
+            ckpt_dir=ckpt_dir,
+        )
+        slug = model.rstrip("/").split("/")[-1].lower()
+        tag_sfx = f"_{out_tag}" if out_tag else (f"_exp{expert_lora_rank}" if expert_lora_rank > 0 else "")
+        local_out = ROOT / "results" / f"grpo_moe_{slug}_{grpo_mode}_s{seed}{tag_sfx}_summary.json"
+        local_out.parent.mkdir(parents=True, exist_ok=True)
+        local_out.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Saved summary to {local_out}")
+        print(json.dumps({k: v for k, v in report.items() if k != "steps_log"}, indent=2))
+        return
+    if eval_bf16:
+        n_eval = eval_samples if eval_samples > 0 else 150
+        eval_max_tokens = 1024 if max_tokens == 256 else max_tokens
+        report = run_eval_moe_bf16.remote(
+            model=model,
+            eval_samples=n_eval,
+            max_tokens=eval_max_tokens,
+            checkpoint_dir=ckpt_dir,
+        )
+        tag_sfx = f"_{out_tag}" if out_tag else ""
+        local_out = ROOT / "results" / f"eval_bf16_math500{tag_sfx}_summary.json"
+        local_out.parent.mkdir(parents=True, exist_ok=True)
+        local_out.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Saved summary to {local_out}")
+        print(json.dumps(report, indent=2))
+        return
+    report = run_moe_audit.remote(model=model, mode=mode, max_tokens=max_tokens)
+    slug = model.rstrip("/").split("/")[-1].lower()
+    local_out = ROOT / "results" / f"moe_audit_{slug}_{mode}.json"
+    local_out.parent.mkdir(parents=True, exist_ok=True)
+    local_out.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"Saved report to {local_out}")
+    print(json.dumps(report, indent=2))

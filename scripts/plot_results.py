@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Generate publication-ready charts from saved Qwen3-30B-A3B MoE audit and 3-seed GRPO JSONs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import statistics
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+RESULTS = ROOT / "results"
+CHARTS = RESULTS / "charts"
+
+
+def plot_routing_flips_by_depth() -> Path:
+    modes = [
+        ("baseline", "Baseline BF16 (vLLM vs HF)", "#4C78A8", "o"),
+        ("bitwise", "Bitwise BF16 (vLLM vs HF)", "#72B7B2", "s"),
+        ("flashrl_fp8", "FlashRL FP8 (vLLM vs HF)", "#E45756", "^"),
+        ("bitwise_fp8", "Bitwise FP8 (vLLM vs HF)", "#F58518", "D"),
+    ]
+    quartiles = ["layers_0_11", "layers_12_23", "layers_24_35", "layers_36_47"]
+    labels = ["Layers 0-11", "Layers 12-23", "Layers 24-35", "Layers 36-47"]
+    x = np.arange(len(quartiles))
+
+    fig, ax = plt.subplots(figsize=(8.2, 4.4), dpi=180)
+    for slug, label, color, marker in modes:
+        data = json.loads((RESULTS / f"moe_audit_qwen3-30b-a3b_{slug}.json").read_text())
+        by_depth = data["expert_flip_stats"]["by_depth_gen_tokens"]
+        ys = [by_depth[q]["any_flip_frac"] * 100.0 for q in quartiles]
+        ax.plot(x, ys, marker=marker, linewidth=2.2, markersize=7, color=color, label=label)
+        for xi, yi in zip(x, ys):
+            offset = 7 if slug in ("flashrl_fp8", "baseline") else -14
+            ax.annotate(f"{yi:.1f}%", (xi, yi), textcoords="offset points", xytext=(0, offset), ha="center", fontsize=8, color=color)
+
+    # BitwiseQwen3MoE trainer line (0.0% across all 4 depth quartiles)
+    verify = json.loads((RESULTS / "verify_bitwise_qwen3-30b-a3b.json").read_text())
+    v_depth = verify["expert_flip_stats"]["by_depth_gen_tokens"]
+    v_ys = [v_depth[q]["any_flip_frac"] * 100.0 for q in quartiles]
+    ax.plot(x, v_ys, marker="*", linewidth=2.5, markersize=9, color="#54A24B", label="BitwiseQwen3MoE (aligned, 0.0%)")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("Top-8 Expert Routing Flip Rate (%)")
+    ax.set_title("Qwen3-30B-A3B (48 Layers, 128 Experts): Routing Flips by Depth")
+    ax.set_ylim(-5, 60)
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+    ax.legend(frameon=True, fontsize=8.0, loc="upper left", bbox_to_anchor=(0.0, 0.62))
+    fig.tight_layout()
+
+    out = CHARTS / "moe_routing_flips_by_depth.png"
+    fig.savefig(out)
+    plt.close(fig)
+    return out
+
+
+def plot_grpo_3seed_comparison() -> Path:
+    ev = json.loads((RESULTS / "eval_bf16_math500_summary.json").read_text())
+    modes = ["bitwise", "fp8_no_tis", "fp8_tis", "fp8_rr"]
+    labels = ["Bitwise\nKL=0", "FP8\nno-TIS", "FP8\n+ TIS", "FP8 + RR\n+ TIS"]
+    colors = ["#54A24B", "#E45756", "#F58518", "#4C78A8"]
+
+    tps_means, kl_means, flip_means = [], [], []
+    acc_means, acc_stds, acc_seeds = [], [], []
+    for m in modes:
+        rows = [json.loads((RESULTS / f"grpo_moe_qwen3-30b-a3b_{m}_s{s}_summary.json").read_text()) for s in (42, 43, 44)]
+        tps_means.append(statistics.mean(r["mean_rollout_tok_per_sec"] for r in rows))
+        kl_means.append(statistics.mean(r["mean_kl_k3"] for r in rows) * 1e3)  # in 1e-3 units
+        flip_means.append(statistics.mean(r["mean_expert_flip_rate"] for r in rows) * 100.0)
+        bm = ev["by_mode"][m]
+        acc_means.append(bm["accuracy_mean"] * 100.0)
+        acc_stds.append(bm["accuracy_std"] * 100.0)
+        acc_seeds.append([r["accuracy"] * 100.0 for r in ev["runs"] if r["mode"] == m])
+
+    base_acc = ev["base"]["accuracy"] * 100.0
+    x = np.arange(len(modes))
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.2), dpi=180)
+
+    # Panel 1: Rollout throughput
+    bars0 = axes[0].bar(x, tps_means, color=colors, width=0.58)
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(labels, fontsize=8.5)
+    axes[0].set_ylabel("Rollout Throughput (tok/s)")
+    axes[0].set_title("Rollout Speed (1x H200)")
+    axes[0].set_ylim(0, 1420)
+    axes[0].grid(axis="y", linestyle="--", alpha=0.35)
+    for b, val in zip(bars0, tps_means):
+        axes[0].text(b.get_x() + b.get_width() / 2, val + 25, f"{val:.0f}", ha="center", va="bottom", fontsize=8.5)
+
+    # Panel 2: Train-inference KL (k3) and Expert Flip Rate
+    w = 0.36
+    b1 = axes[1].bar(x - w / 2, kl_means, width=w, color="#4C78A8", label="Mean KL k3 (x1e-3)")
+    ax1_r = axes[1].twinx()
+    b2 = ax1_r.bar(x + w / 2, flip_means, width=w, color="#E45756", alpha=0.85, label="Expert Flip Rate (%)")
+    axes[1].set_xticks(x)
+    axes[1].set_xticklabels(labels, fontsize=8.5)
+    axes[1].set_ylabel("Mean Train-Inf KL k3 (x1e-3)", color="#4C78A8")
+    ax1_r.set_ylabel("Top-8 Expert Flip Rate (%)", color="#E45756")
+    axes[1].set_title("Mismatch and Expert Flips")
+    axes[1].set_ylim(0, 5.2)
+    ax1_r.set_ylim(0, 52)
+    axes[1].grid(axis="y", linestyle="--", alpha=0.35)
+    for b, val in zip(b1, kl_means):
+        axes[1].text(b.get_x() + b.get_width() / 2, val + 0.12, f"{val:.2f}", ha="center", va="bottom", fontsize=7.5, color="#4C78A8")
+    for b, val in zip(b2, flip_means):
+        ax1_r.text(b.get_x() + b.get_width() / 2, val + 1.0, f"{val:.1f}%", ha="center", va="bottom", fontsize=7.5, color="#E45756")
+    lines1, labels1 = axes[1].get_legend_handles_labels()
+    lines2, labels2 = ax1_r.get_legend_handles_labels()
+    axes[1].legend(lines1 + lines2, labels1 + labels2, fontsize=7.5, loc="upper left")
+
+    # Panel 3: Fair BF16 MATH-500 Accuracy (n=150, 3 seeds)
+    axes[2].bar(x, acc_means, yerr=acc_stds, capsize=4, color=colors, alpha=0.82, width=0.58)
+    for xi, seeds in zip(x, acc_seeds):
+        axes[2].scatter([xi] * len(seeds), seeds, color="#1F1F1F", s=24, zorder=5)
+    axes[2].axhline(base_acc, color="#333333", linestyle="--", linewidth=1.3, label=f"Base BF16 ({base_acc:.1f}%)")
+    axes[2].set_xticks(x)
+    axes[2].set_xticklabels(labels, fontsize=8.5)
+    axes[2].set_ylabel("MATH-500 Accuracy (%)")
+    axes[2].set_title("Fair BF16 Eval (n=150, 3 seeds)")
+    axes[2].set_ylim(28, 56)
+    axes[2].grid(axis="y", linestyle="--", alpha=0.35)
+    axes[2].legend(fontsize=8, loc="lower right")
+    for xi, mean_v, std_v in zip(x, acc_means, acc_stds):
+        axes[2].text(xi, mean_v + std_v + 1.1, f"{mean_v:.1f}%", ha="center", va="bottom", fontsize=8.5)
+
+    fig.suptitle("Qwen3-30B-A3B 40-Step LoRA GRPO on MATH-500 (3 Seeds, 1x H200)", fontsize=11.5, y=1.01)
+    fig.tight_layout()
+
+    out = CHARTS / "moe_grpo_3seed_comparison.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def plot_speedup_and_exp_lora() -> Path:
+    bench = json.loads((RESULTS / "bench_moe_speedup.json").read_text())["full_48l_step_bench"]
+    ev = json.loads((RESULTS / "eval_bf16_math500_exp8_s100_summary.json").read_text())
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.4, 4.2), dpi=180)
+
+    # Left panel: 48-layer fwd+bwd step time (8 x 1024 tokens)
+    s_labels = ["Python Loop\nUnbatched", "grouped_mm\nUnbatched", "grouped_mm\n+ Packed"]
+    s_vals = [
+        bench["loop_unbatched_sec"],
+        bench["grouped_unbatched_sec"],
+        bench["grouped_packed_sec"],
+    ]
+    s_colors = ["#E45756", "#F58518", "#54A24B"]
+    x0 = np.arange(len(s_labels))
+    bars0 = axes[0].bar(x0, s_vals, color=s_colors, width=0.55)
+    axes[0].set_xticks(x0)
+    axes[0].set_xticklabels(s_labels, fontsize=8.5)
+    axes[0].set_ylabel("48-Layer Fwd + Bwd Time (s)")
+    axes[0].set_title("Qwen3-30B-A3B Train Step (8 x 1024 tok, 1x H200)")
+    axes[0].set_ylim(0, 21.5)
+    axes[0].grid(axis="y", linestyle="--", alpha=0.35)
+    tags = ["1.0x", f"{bench['speedup_grouped_only']:.2f}x", f"{bench['speedup_grouped_packed']:.2f}x"]
+    for b, val, tag in zip(bars0, s_vals, tags):
+        axes[0].text(
+            b.get_x() + b.get_width() / 2,
+            val + 0.45,
+            f"{val:.2f}s ({tag})",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+        )
+
+    # Right panel: 100-step Expert-LoRA (r=8) fair BF16 MATH-500 accuracy
+    modes = ["bitwise", "fp8_tis", "fp8_no_tis", "fp8_rr"]
+    m_labels = ["Bitwise\nKL=0", "FP8\n+ TIS", "FP8\nno-TIS", "FP8 + RR\n+ TIS"]
+    m_colors = ["#54A24B", "#F58518", "#E45756", "#4C78A8"]
+    accs = [ev["by_mode"][m]["accuracy_mean"] * 100.0 for m in modes]
+    boxed = [ev["by_mode"][m]["boxed_frac_mean"] * 100.0 for m in modes]
+    base_acc = ev["base"]["accuracy"] * 100.0
+
+    x1 = np.arange(len(modes))
+    w = 0.36
+    b_acc = axes[1].bar(x1 - w / 2, accs, width=w, color=m_colors, label="BF16 Accuracy (%)")
+    b_box = axes[1].bar(x1 + w / 2, boxed, width=w, color=m_colors, alpha=0.38, edgecolor=m_colors, linewidth=1.2, label="Boxed Frac (%)")
+    axes[1].axhline(base_acc, color="#333333", linestyle="--", linewidth=1.3, label=f"Base BF16 ({base_acc:.1f}%)")
+    axes[1].set_xticks(x1)
+    axes[1].set_xticklabels(m_labels, fontsize=8.5)
+    axes[1].set_ylabel("MATH-500 Score (%)")
+    axes[1].set_title("100-Step Expert-LoRA r=8 (n=150, s42, BF16 Eval)")
+    axes[1].set_ylim(25, 80)
+    axes[1].grid(axis="y", linestyle="--", alpha=0.35)
+    axes[1].legend(fontsize=8, loc="upper right")
+    for b, val in zip(b_acc, accs):
+        axes[1].text(b.get_x() + b.get_width() / 2, val + 0.9, f"{val:.1f}%", ha="center", va="bottom", fontsize=8)
+    for b, val in zip(b_box, boxed):
+        axes[1].text(b.get_x() + b.get_width() / 2, val + 0.9, f"{val:.1f}%", ha="center", va="bottom", fontsize=7.5, alpha=0.8)
+
+    fig.tight_layout()
+    out = CHARTS / "moe_speedup_and_exp_lora.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def main() -> None:
+    CHARTS.mkdir(parents=True, exist_ok=True)
+    p1 = plot_routing_flips_by_depth()
+    p2 = plot_grpo_3seed_comparison()
+    p3 = plot_speedup_and_exp_lora()
+    print(f"Saved {p1}")
+    print(f"Saved {p2}")
+    print(f"Saved {p3}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,42 @@
+[
+  {
+    "id": "math_01",
+    "prompt": "Solve step by step and end with \\boxed{answer}: A train travels 180 miles in 3 hours, then 150 miles in 2 hours. What is its average speed in miles per hour for the whole trip?",
+    "answer": "66"
+  },
+  {
+    "id": "math_02",
+    "prompt": "Solve step by step and end with \\boxed{answer}: What is the sum of all positive integers n such that n^2 - 19n + 99 is a perfect square?",
+    "answer": "38"
+  },
+  {
+    "id": "math_03",
+    "prompt": "Solve step by step and end with \\boxed{answer}: If 3x + 7 = 22, what is the value of 6x - 5?",
+    "answer": "25"
+  },
+  {
+    "id": "math_04",
+    "prompt": "Solve step by step and end with \\boxed{answer}: How many positive divisors does 360 have?",
+    "answer": "24"
+  },
+  {
+    "id": "math_05",
+    "prompt": "Solve step by step and end with \\boxed{answer}: A rectangle has perimeter 54 and its length is twice its width. What is its area?",
+    "answer": "162"
+  },
+  {
+    "id": "math_06",
+    "prompt": "Solve step by step and end with \\boxed{answer}: What is the remainder when 2^100 is divided by 7?",
+    "answer": "2"
+  },
+  {
+    "id": "math_07",
+    "prompt": "Solve step by step and end with \\boxed{answer}: Two fair six-sided dice are rolled. Express as a reduced fraction the probability that their sum is 9.",
+    "answer": "1/9"
+  },
+  {
+    "id": "math_08",
+    "prompt": "Solve step by step and end with \\boxed{answer}: The sum of five consecutive integers is 135. What is the largest of the five integers?",
+    "answer": "29"
+  }
+]

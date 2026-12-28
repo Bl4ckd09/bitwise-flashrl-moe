@@ -1,0 +1,19 @@
+[project]
+name = "bitwise-flashrl-moe"
+version = "0.1.0"
+description = "Single-H200 Bitwise RL (KL=0) vs FlashRL FP8 rollout and expert routing flip benchmark on Qwen3-30B-A3B MoE."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
