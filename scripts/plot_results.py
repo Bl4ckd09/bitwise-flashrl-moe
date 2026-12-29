@@ -211,6 +211,7 @@ def plot_zero_copy_and_bitwise_fp8() -> Path:
     ev_1024_exp8 = json.loads((RESULTS / "eval_bf16_math500_exp8_s100_summary.json").read_text())
     ev_1024_bfp8 = json.loads((RESULTS / "eval_bf16_math500_bitwise_fp8_s100_summary.json").read_text())
     ev_2048 = json.loads((RESULTS / "eval_bf16_math500_drgrpo_2048_summary.json").read_text())
+    ev_2048_gspo = json.loads((RESULTS / "eval_bf16_math500_bitwise_fp8_gspo_2048_summary.json").read_text())
 
     fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.4), dpi=180)
 
@@ -262,28 +263,28 @@ def plot_zero_copy_and_bitwise_fp8() -> Path:
         "Bitwise FP8\n1024 (100s)",
         "Bitwise BF16\n1024 (exp8)",
         "Base\n2048",
-        "FP8 TIS\n2048 (60s)",
-        "FP8 RR\n2048 (60s)",
-        "Bitwise\n2048 (60s)",
+        "FP8 RR\n2048 DrGRPO",
+        "Bitwise\n2048 DrGRPO",
+        "Bitwise FP8\n2048 GSPO",
     ]
     a_vals = [
         ev_1024_bfp8["base"]["accuracy"] * 100.0,
         ev_1024_bfp8["by_mode"]["bitwise_fp8"]["accuracy_mean"] * 100.0,
         ev_1024_exp8["by_mode"]["bitwise"]["accuracy_mean"] * 100.0,
         ev_2048["base"]["accuracy"] * 100.0,
-        ev_2048["by_mode"]["fp8_tis"]["accuracy_mean"] * 100.0,
         ev_2048["by_mode"]["fp8_rr"]["accuracy_mean"] * 100.0,
         ev_2048["by_mode"]["bitwise"]["accuracy_mean"] * 100.0,
+        ev_2048_gspo["by_mode"]["bitwise_fp8"]["accuracy_mean"] * 100.0,
     ]
-    a_colors = ["#9E9E9E", "#54A24B", "#2E7D32", "#757575", "#F58518", "#4C78A8", "#72B7B2"]
+    a_colors = ["#9E9E9E", "#54A24B", "#2E7D32", "#757575", "#4C78A8", "#72B7B2", "#1B5E20"]
     x1 = np.arange(len(a_labels))
     bars1 = axes[1].bar(x1, a_vals, color=a_colors, width=0.60)
     axes[1].axvline(2.5, color="#666666", linestyle=":", linewidth=1.2)
     axes[1].set_xticks(x1)
-    axes[1].set_xticklabels(a_labels, fontsize=7.5)
+    axes[1].set_xticklabels(a_labels, fontsize=7.2)
     axes[1].set_ylabel("Fair BF16 MATH-500 Accuracy (%)")
-    axes[1].set_title("Fair BF16 Eval: Bitwise FP8 (1024) & Dr. GRPO (2048)")
-    axes[1].set_ylim(25, 64)
+    axes[1].set_title("Fair BF16 Eval: 1024 vs 2048 Tokens (n=150, s42)")
+    axes[1].set_ylim(25, 84)
     axes[1].grid(axis="y", linestyle="--", alpha=0.35)
     for b, val in zip(bars1, a_vals):
         axes[1].text(
@@ -302,16 +303,96 @@ def plot_zero_copy_and_bitwise_fp8() -> Path:
     return out
 
 
+def plot_offpolicy_gspo_stress() -> Path:
+    ev_off = json.loads((RESULTS / "eval_bf16_math500_offpolicy_e4_summary.json").read_text())
+    ev_bg = json.loads((RESULTS / "eval_bf16_math500_bitwise_fp8_gspo_e4_summary.json").read_text())
+
+    train_files = [
+        ("fp8_tis", "FP8 + TIS\n(exp=8)", "grpo_moe_qwen3-30b-a3b_fp8_tis_s42_offpolicy_e4_exp8_summary.json", "#E45756"),
+        ("fp8_rr", "FP8 + RR\n(exp=8)", "grpo_moe_qwen3-30b-a3b_fp8_rr_s42_offpolicy_e4_exp8_summary.json", "#B279A2"),
+        ("bitwise_fp8", "Bitwise FP8\n+ GRPO", "grpo_moe_qwen3-30b-a3b_bitwise_fp8_s42_offpolicy_e4_summary.json", "#9E9E9E"),
+        ("fp8_gspo", "FP8 + GSPO\n(exp=8)", "grpo_moe_qwen3-30b-a3b_fp8_gspo_s42_offpolicy_e4_exp8_summary.json", "#4C78A8"),
+        ("fp8_no_tis", "FP8 no-TIS\n(exp=8)", "grpo_moe_qwen3-30b-a3b_fp8_no_tis_s42_offpolicy_e4_exp8_summary.json", "#F58518"),
+        ("bitwise_fp8_gspo", "Bitwise FP8\n+ GSPO", "grpo_moe_qwen3-30b-a3b_bitwise_fp8_s42_bitwise_fp8_gspo_e4_summary.json", "#54A24B"),
+    ]
+
+    accs, boxed, kls, avg_toks, labels, colors = [], [], [], [], [], []
+    base_acc = ev_off["base"]["accuracy"] * 100.0
+    base_toks = ev_off["base"]["total_tokens"] / ev_off["base"]["num_samples"]
+
+    for key, label, fname, color in train_files:
+        tr = json.loads((RESULTS / fname).read_text())
+        kls.append(tr["mean_kl_k3"] * 1e3)
+        if key == "bitwise_fp8_gspo":
+            run = ev_bg["runs"][0]
+        else:
+            run = next(r for r in ev_off["runs"] if r["mode"] == key)
+        accs.append(run["accuracy"] * 100.0)
+        boxed.append(run["boxed_frac"] * 100.0)
+        avg_toks.append(run["total_tokens"] / run["num_samples"])
+        labels.append(label)
+        colors.append(color)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.8, 4.4), dpi=180)
+    x = np.arange(len(labels))
+    w = 0.38
+
+    # Left panel: Fair BF16 MATH-500 accuracy & boxed_frac under 4 PPO epochs (lr=8e-5)
+    b_acc = axes[0].bar(x - w / 2, accs, width=w, color=colors, label="BF16 Accuracy (%)")
+    b_box = axes[0].bar(x + w / 2, boxed, width=w, color=colors, alpha=0.35, edgecolor=colors, linewidth=1.2, label="Boxed Frac (%)")
+    axes[0].axhline(base_acc, color="#333333", linestyle="--", linewidth=1.3, label=f"Base BF16 ({base_acc:.1f}%)")
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(labels, fontsize=7.8)
+    axes[0].set_ylabel("MATH-500 Score (%)")
+    axes[0].set_title("Off-Policy Stress Test: 4 PPO Epochs, lr=8e-5 (n=150, s42)")
+    axes[0].set_ylim(0, 112)
+    axes[0].grid(axis="y", linestyle="--", alpha=0.35)
+    axes[0].legend(fontsize=7.8, loc="upper left")
+    for b, val in zip(b_acc, accs):
+        axes[0].text(b.get_x() + b.get_width() / 2, val + 1.5, f"{val:.1f}%", ha="center", va="bottom", fontsize=7.5)
+    for b, val in zip(b_box, boxed):
+        axes[0].text(b.get_x() + b.get_width() / 2, val + 1.5, f"{val:.0f}%", ha="center", va="bottom", fontsize=7.0, alpha=0.8)
+
+    # Right panel: Mean Train-Inf KL (x1e-3) & Avg Eval Length
+    b_kl = axes[1].bar(x - w / 2, kls, width=w, color="#4C78A8", label="Mean KL k3 (x1e-3)")
+    ax1_r = axes[1].twinx()
+    b_tok = ax1_r.bar(x + w / 2, avg_toks, width=w, color="#72B7B2", alpha=0.82, label="Avg Eval Tokens")
+    ax1_r.axhline(base_toks, color="#333333", linestyle=":", linewidth=1.2, label=f"Base Length ({base_toks:.0f} tok)")
+    axes[1].set_xticks(x)
+    axes[1].set_xticklabels(labels, fontsize=7.8)
+    axes[1].set_ylabel("Mean Train-Inf KL k3 (x1e-3)", color="#4C78A8")
+    ax1_r.set_ylabel("Avg Eval Tokens / Problem", color="#2B6F6B")
+    axes[1].set_title("KL Divergence & Reasoning Conciseness (4 PPO Epochs)")
+    axes[1].set_ylim(0, 310)
+    ax1_r.set_ylim(0, 1220)
+    axes[1].grid(axis="y", linestyle="--", alpha=0.35)
+    for b, val in zip(b_kl, kls):
+        axes[1].text(b.get_x() + b.get_width() / 2, val + 5.0, f"{val:.1f}" if val > 0 else "0.0", ha="center", va="bottom", fontsize=7.2, color="#4C78A8")
+    for b, val in zip(b_tok, avg_toks):
+        ax1_r.text(b.get_x() + b.get_width() / 2, val + 18, f"{val:.0f}", ha="center", va="bottom", fontsize=7.2, color="#2B6F6B")
+    l1, lb1 = axes[1].get_legend_handles_labels()
+    l2, lb2 = ax1_r.get_legend_handles_labels()
+    axes[1].legend(l1 + l2, lb1 + lb2, fontsize=7.3, loc="upper right")
+
+    fig.tight_layout()
+    out = CHARTS / "moe_offpolicy_gspo_stress.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
 def main() -> None:
     CHARTS.mkdir(parents=True, exist_ok=True)
     p1 = plot_routing_flips_by_depth()
     p2 = plot_grpo_3seed_comparison()
     p3 = plot_speedup_and_exp_lora()
     p4 = plot_zero_copy_and_bitwise_fp8()
+    p5 = plot_offpolicy_gspo_stress()
     print(f"Saved {p1}")
     print(f"Saved {p2}")
     print(f"Saved {p3}")
     print(f"Saved {p4}")
+    print(f"Saved {p5}")
 
 
 if __name__ == "__main__":

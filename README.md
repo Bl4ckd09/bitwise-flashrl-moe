@@ -2,7 +2,7 @@
 
 Single-H200 benchmark and differentiable LoRA GRPO trainer for sparse Mixture-of-Experts RL on `Qwen/Qwen3-30B-A3B` (30.5B total parameters, 3.3B active, 48 layers, 128 experts, top-8 routing).
 
-This repo ports the dense [bitwise-flashrl](https://github.com/Bl4ckd09/bitwise-flashrl) stack to sparse MoE and adds 48-layer expert routing-flip measurement, Routing Replay, Hopper grouped-GEMM MoE backward, zero-copy shared GPU weights, and FP8 bitwise-exact RL (`bitwise_fp8`). Every number below was measured on Modal 1x H200 (141 GB) with `vllm 0.36.0` and `transformers 5.27.1`.
+This repo ports the dense [bitwise-flashrl](https://github.com/Bl4ckd09/bitwise-flashrl) stack to sparse MoE and adds 48-layer expert routing-flip measurement, Routing Replay, Hopper grouped-GEMM MoE backward, zero-copy shared GPU weights, FP8 bitwise-exact RL (`bitwise_fp8`), and Qwen3-MoE GSPO (Group Sequence Policy Optimization). Every number below was measured on Modal 1x H200 (141 GB) with `vllm 0.36.0` and `transformers 5.27.1`.
 
 ## Summary of Findings
 
@@ -13,6 +13,7 @@ This repo ports the dense [bitwise-flashrl](https://github.com/Bl4ckd09/bitwise-
 5. Zero-copy shared GPU weights and co-resident HBM speed up end-to-end GRPO by 3.55x to 3.96x. Aliasing vLLM's GPU weights directly removes CPU offload and sleep-mode PCIe copies, dropping 1024-token step time from `44.8s` to `12.6s` (BF16 `bitwise`), `41.0s` to `10.5s` (`fp8_rr` with 6,144 experts syncing in `0.166s`, 40.6x faster than `6.73s`), and `11.3s` in `bitwise_fp8`.
 6. **`bitwise_fp8` hits exact `KL = 0.0` and 0.0% flips in FP8 across 100 live RL steps at 29.0 GiB model VRAM.** Wrapping vLLM's live `CutlassFp8LinearKernel` and `FusedMoEKernel` in custom autograd functions with Straight-Through Estimator (STE) BF16/grouped-GEMM backward, and disabling Inductor norm fusion while keeping `FULL_DECODE_ONLY` CUDA graphs, sustains `kl_k3 = 0.0` and `0.0%` flips at `948.6 tok/s` (`11.3s/step`, `0.029s` live FP8 sync) and lifts fair BF16 MATH-500 accuracy from 34.7% to 50.7% (+16.0 pts, 1 seed `s42`).
 7. Unfreezing all 6,144 experts (`expert_lora_rank=8`) over 100 steps pushes BF16 `bitwise` to 55.3% (+20.7 pts over 34.7% base), and raising `max_tokens` to 2048 with Dr. GRPO lifts the base model to 45.3% (+10.6 pts) and both `bitwise` and `fp8_rr` to 52.7% after 60 steps.
+8. **Under 4 PPO mini-epochs (`lr=8e-5`, 40 steps), `bitwise_fp8` + GSPO reaches 57.8% +/- 13.1% across 3 seeds at 1024 tokens (`66.0 / 64.7 / 42.7%`, 0/3 collapses) and 76.7% (115/150, +31.3 pts over 45.3% base, `boxed_frac=93.3%`, 764 avg tokens) at 2048 tokens (`lr=5e-5`, 14.3 min, `s42`, 29.0 GiB model VRAM).** Under the exact same 1024-token off-policy stress test (`s42`), `fp8_tis`, `fp8_rr`, and unclipped `bitwise_fp8` all collapse to 0.0%, showing that bitwise `KL = 0.0` and sequence-level GSPO trust-region clipping are complementary.
 
 ## Phase 1 Static Mismatch, Batch Invariance, and 48-Layer Routing Flips
 
@@ -103,20 +104,40 @@ To eliminate the remaining `1.93e-3` FP8 quantization KL without giving up FP8 s
 
 Across all 100 live GRPO steps of `bitwise_fp8` (`seed=42`, `max_tokens=1024`), `kl_k3` stayed `0.0`, `max|Δlogp|` stayed `0.0`, and expert flips stayed `0.0%` through every STE LoRA update and live `0.029s` FP8 re-quantization sync. On the held-out fair BF16 MATH-500 eval (`n=150`, `max_tokens=1024`), `bitwise_fp8` reached 50.7% (76/150, +16.0 pts over 34.7% base, `boxed_frac=62.7%`) using 29.0 GiB of model weights (small enough to fit on a single 80 GB H100).
 
-## 2048-Token Dr. GRPO (`max_tokens=2048`)
+## 2048-Token Reasoning (Dr. GRPO vs `bitwise_fp8` + GSPO)
 
-At `max_tokens=1024`, roughly 29% to 44% of MATH-500 chains truncated before `\boxed{}`. Adding `--loss-type dr_grpo` (removing per-group advantage std normalization and normalizing loss by fixed `max_tokens`) plus `8192`-token packed micro-batching enabled 60-step 2048-token runs on 1x H200 (`seed=42`, fair BF16 eval `n=150`, `max_tokens=2048`):
+At `max_tokens=1024`, roughly 29% to 44% of MATH-500 chains truncated before `\boxed{}`. Adding `--loss-type dr_grpo` (removing per-group advantage std normalization and normalizing loss by fixed `max_tokens`) plus `8192`-token packed micro-batching enabled 2048-token runs on 1x H200 (`seed=42`, fair BF16 eval `n=150`, `max_tokens=2048`):
 
-| Mode (60 steps, `max_tokens=2048`, `s42`, 1x H200) | BF16 Acc (`n=150`) | Boxed Frac | Mean `kl_k3` | Flip % | Step / Sync |
+| Mode (`max_tokens=2048`, `s42`, 1x H200) | BF16 Acc (`n=150`) | Boxed Frac | Avg Eval Tok | Mean `kl_k3` | Step / Sync |
 |---|---:|---:|---:|---:|---:|
-| Base (`Qwen3-30B-A3B`) | 45.3% (68/150) | 56.0% | n/a | n/a | n/a |
-| `bitwise` zero-copy (`exp=0`) | 52.7% (+7.3) | 64.7% | 0.0 | 0.0% | 25.4s / 0.013s |
-| `fp8_rr` co-resident (`exp=8`) | 52.7% (+7.3) | 66.7% | 1.83e-3 | 0.0% | 19.7s / 0.166s |
-| `fp8_tis` co-resident (`exp=8`) | 50.0% (+4.7) | 60.7% | 3.14e-3 | 44.5% | 19.8s / 0.174s |
+| Base (`Qwen3-30B-A3B`) | 45.3% (68/150) | 56.0% | 1,983 | n/a | n/a |
+| `fp8_tis` Dr. GRPO (60s, 1 ep, `exp=8`) | 50.0% (+4.7) | 60.7% | 1,886 | 3.14e-3 | 19.8s / 0.174s |
+| `fp8_rr` Dr. GRPO (60s, 1 ep, `exp=8`) | 52.7% (+7.3) | 66.7% | 1,925 | 1.83e-3 | 19.7s / 0.166s |
+| `bitwise` Dr. GRPO (60s, 1 ep, `exp=0`) | 52.7% (+7.3) | 64.7% | 1,951 | 0.0 | 25.4s / 0.013s |
+| `bitwise_fp8` + GSPO (40s, 4 ep, `lr=5e-5`) | 76.7% (115/150, +31.3) | 93.3% | 764 | 0.0 | 21.4s / 0.025s |
 
-Raising the generation budget to 2048 lifted the base model by 10.6 pts (34.7% to 45.3%), and both `bitwise` and `fp8_rr` gained another 7.3 pts to 52.7% (1 seed `s42`, so the 2.7-point gap over `fp8_tis` is directional). Accuracy stayed below the 100-step 1024-token `bitwise` peak (55.3%) because 60 steps of Dr. GRPO at `lr=2e-5` without std normalization takes smaller update steps, and Qwen3 `<think>` chains still average 1,951/2,048 tokens (`boxed_frac=64.7%`).
+Raising the generation budget to 2048 lifted the base model by 10.6 pts (34.7% to 45.3%). With 1-epoch Dr. GRPO at `lr=2e-5`, `bitwise` and `fp8_rr` reached 52.7% while `<think>` still averaged 1,951/2,048 tokens. Switching to 4-epoch `bitwise_fp8` + GSPO (`lr=5e-5`, `gspo_clip_eps=0.1`, 14.3 min total, 29.0 GiB model VRAM) pushed fair BF16 MATH-500 to 76.7% (+31.3 pts over 2048 base, +42.0 pts over 1024 base) while cutting average eval length 2.6x (1,983 to 764 tokens) and holding exact `kl_k3 = 0.0` across all 40 steps (1 seed `s42`).
 
 ![Zero-copy, Bitwise FP8, and 2048 Dr. GRPO](results/charts/moe_zero_copy_and_bitwise_fp8.png)
+
+## Off-Policy MoE Stress Test (GSPO vs TIS vs Routing Replay vs `bitwise_fp8`)
+
+On-policy 1-epoch GRPO at `lr=2e-5` was too gentle to induce FP8 MoE collapse. Running 4 PPO mini-epochs per rollout batch (`--ppo-epochs 4`, `lr=8e-5`, 40 steps = 160 gradient updates, `max_tokens=1024`, `seed=42`, fair BF16 eval `n=150`) separates the algorithms cleanly:
+
+| Mode (40 steps x 4 PPO epochs, `lr=8e-5`, `s42`) | Fair BF16 Acc (base 34.7%) | Boxed Frac | Mean `kl_k3` | Avg Eval Tok | Wall Time |
+|---|---:|---:|---:|---:|---:|
+| `bitwise_fp8` + GSPO (`exp=0`, `eps=0.1`) | 66.0% (99/150, +31.3) | 97.3% | 0.0 | 388 | 6.7 min |
+| `fp8_no_tis` (`exp=8`, unclipped) | 62.0% (93/150, +27.3) | 86.0% | 5.02e-2 | 952 | 6.5 min |
+| `fp8_gspo` (`exp=8`, GSPO `eps=0.1`) | 58.7% (88/150, +24.0) | 71.3% | 2.46e-2 | 1,024 | 7.1 min |
+| `bitwise_fp8` + GRPO (`exp=0`, unclipped) | 0.0% (0/150, -34.7) | 72.7% | 0.0 | 779 | 8.0 min |
+| `fp8_rr` (`exp=8`, TIS `clip=2.0`) | 0.0% (0/150, -34.7) | 3.3% | 6.06e-2 | 1,024 | 8.3 min |
+| `fp8_tis` (`exp=8`, TIS `clip=2.0`) | 0.0% (0/150, -34.7) | 0.0% | 2.62e-1 | 1,024 | 8.3 min |
+
+Two findings stand out from this 1-seed (`s42`) stress test. First, bitwise `KL = 0.0` alone does not replace PPO trust-region clipping under multi-epoch staleness. Token-level TIS (`clamp(is_ratio, max=2.0)`) lacks a PPO trust-region ceiling, so 4 mini-epochs at `lr=8e-5` drove `fp8_tis`, `fp8_rr`, and unclipped `bitwise_fp8` into collapse (`bitwise_fp8` over-optimized `\boxed{}` formatting to 72.7% while accuracy dropped to 0.0%).
+
+Second, combining bitwise FP8 alignment (`kl_k3 = 0.0` at mini-epoch 0) with sequence-level GSPO clipping (`gspo_loss_torch`, `clip_eps=0.1` across mini-epochs 1-3) flips `bitwise_fp8` from 0.0% collapse to 66.0% on `s42` (+31.3 pts over base) in 6.7 minutes at 29.0 GiB model VRAM. Across 3 seeds (`s42/s43/s44`), `bitwise_fp8` + GSPO averaged 57.8% +/- 13.1% (`66.0 / 64.7 / 42.7%`, +23.1 pts over 34.7% base, 0/3 collapses, `kl_k3 = 0.0` on all 120 steps), raising `boxed_frac` from 43.3% to 88.2% +/- 9.7% and cutting average eval length from 1,000 to 518 tokens per problem (`388 / 761 / 405`). Multi-seed confirmation is still needed before claiming general stability for `fp8_no_tis` (62.0% on `s42` at 2x GSPO KL).
+
+![Off-policy GSPO stress test](results/charts/moe_offpolicy_gspo_stress.png)
 
 ## Reproducing
 
@@ -142,14 +163,16 @@ modal-pick run modal_app.py --verify-bitwise
 modal-pick run modal_app.py --verify-bitwise-fp8
 ```
 
-Run GRPO (zero-copy `bitwise` or `bitwise_fp8`, co-resident `fp8_rr` with `--expert-lora-rank 8`, or `--loss-type dr_grpo --max-tokens 2048`) and fair BF16 eval:
+Run GRPO, Dr. GRPO, or multi-epoch GSPO (`bitwise_fp8` + GSPO reaches 66.0% at 1024 tokens and 76.7% at 2048 tokens) and fair BF16 eval:
 
 ```bash
-modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --seed 42 \
-  --steps 100 --max-tokens 1024 --prompts-per-step 2 --group-size 4 --eval-samples 0
-modal-pick run modal_app.py --train-grpo --grpo-mode fp8_rr --seed 42 \
-  --steps 60 --max-tokens 2048 --loss-type dr_grpo --expert-lora-rank 8 --eval-samples 0
-modal-pick run modal_app.py --eval-bf16 --eval-samples 150 --max-tokens 1024
+modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --loss-type gspo \
+  --ppo-epochs 4 --lr 5e-5 --seed 42 --steps 40 --max-tokens 2048 --eval-samples 0
+modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --loss-type gspo \
+  --ppo-epochs 4 --lr 8e-5 --seed 42 --steps 40 --max-tokens 1024 --eval-samples 0
+modal-pick run modal_app.py --train-grpo --grpo-mode fp8_gspo --expert-lora-rank 8 \
+  --ppo-epochs 4 --lr 8e-5 --seed 42 --steps 40 --max-tokens 1024 --eval-samples 0
+modal-pick run modal_app.py --eval-bf16 --eval-samples 150 --max-tokens 2048
 modal-pick run modal_app.py --bench-speedup
 ```
 
@@ -163,7 +186,7 @@ python3 scripts/plot_results.py
 
 - `src/bitwise_flashrl_moe/bitwise_qwen3_moe.py`: Differentiable batch-invariant Qwen3-MoE LoRA trainer (BF16 and zero-copy FP8 STE, grouped-GEMM backward, Routing Replay)
 - `src/bitwise_flashrl_moe/metrics.py`: Logprob mismatch (`kl_k1`, `kl_k3`, IS ratios) and top-k expert flip metrics
-- `src/bitwise_flashrl_moe/grpo.py`: Verifiable math reward, GRPO and Dr. GRPO advantages, and FlashRL TIS loss
+- `src/bitwise_flashrl_moe/grpo.py`: Verifiable math reward, GRPO and Dr. GRPO advantages, FlashRL TIS loss, and sequence-level GSPO loss
 - `scripts/check_moe_mismatch.py`: Phase 1 static mismatch, BS=1 vs BS=8 invariance, and 48-layer routing flip audit
 - `scripts/verify_bitwise_moe.py`: Phase 2 BF16 `KL = 0.0`, `0.0%` flip, and backward gradient verifier
 - `scripts/verify_bitwise_fp8_moe.py`: Phase 2 FP8 `KL = 0.0` and per-layer routing flip diagnostic
@@ -171,6 +194,6 @@ python3 scripts/plot_results.py
 - `scripts/eval_moe_bf16.py`: Single-load deterministic BF16 evaluator for base + saved attention/router/expert LoRA checkpoints
 - `scripts/bench_moe_speedup.py`: Grouped-GEMM backward + packed batching microbenchmark and 48-layer speedup check
 - `scripts/verify_expert_lora.py`: Numerical check of grouped-GEMM `grad_w13`/`grad_w2` and vLLM FP8 expert layout inspector
-- `scripts/plot_results.py`: Generates all 4 charts under `results/charts/`
+- `scripts/plot_results.py`: Generates all 5 charts under `results/charts/`
 - `modal_app.py`: Modal 1x H200 entrypoints for all phases
-- `tests/`: Unit tests for metrics, GRPO/Dr. GRPO/TIS loss, zero-copy pointer aliasing, and FP8 STE autograd
+- `tests/`: Unit tests for metrics, GRPO/Dr. GRPO/TIS/GSPO loss, zero-copy pointer aliasing, and FP8 STE autograd
