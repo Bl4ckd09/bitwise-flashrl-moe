@@ -42,8 +42,21 @@ def aggregate_by_mode(records: list[dict]) -> dict[str, dict]:
     return out
 
 
-def load_math_test(limit: int) -> list[dict[str, str]]:
+def load_eval_dataset(dataset: str, limit: int) -> list[dict[str, str]]:
     from datasets import load_dataset
+
+    if dataset == "gsm8k":
+        ds = load_dataset("openai/gsm8k", "main", split="test")
+        rows = []
+        for row in ds:
+            ans = str(row["answer"]).split("####")[-1].strip()
+            rows.append(
+                {
+                    "prompt": f"Solve step by step and end with \\boxed{{answer}}: {row['question']}",
+                    "answer": normalize_answer(ans),
+                }
+            )
+        return rows[:limit] if limit > 0 else rows
 
     ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
     rows = [
@@ -233,6 +246,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", default="Qwen/Qwen3-30B-A3B")
     p.add_argument("--checkpoint-dir", type=Path, default=None)
     p.add_argument("--checkpoints", type=Path, nargs="*", default=None)
+    p.add_argument("--dataset", choices=("math500", "gsm8k"), default="math500")
     p.add_argument("--eval-samples", type=int, default=150)
     p.add_argument("--max-tokens", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
@@ -250,7 +264,7 @@ def main() -> None:
     from vllm import LLM
     from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
 
-    eval_rows = load_math_test(args.eval_samples)
+    eval_rows = load_eval_dataset(args.dataset, args.eval_samples)
     ckpt_paths = collect_checkpoints(args.checkpoint_dir, args.checkpoints)
 
     llm = LLM(
@@ -308,6 +322,7 @@ def main() -> None:
 
     summary = {
         "model": args.model,
+        "dataset": args.dataset,
         "precision": "bfloat16",
         "eval_samples": args.eval_samples,
         "max_tokens": args.max_tokens,

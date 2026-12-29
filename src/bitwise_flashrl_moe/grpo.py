@@ -169,12 +169,46 @@ def gspo_loss_torch(
     pg_loss = -torch.minimum(surr1, surr2)
 
     s_val = float(s_i.detach().item())
-    is_clipped = 1.0 if abs(s_val - 1.0) > clip_eps else 0.0
+    is_clipped = 1.0 if float(surr2.detach().item()) < float(surr1.detach().item()) else 0.0
     metrics = {
         "pg_loss": float(pg_loss.detach().item()),
         "kl_loss": 0.0,
         "tis_clip_frac": is_clipped,
         "mean_is_ratio": s_val,
         "max_is_ratio": s_val,
+    }
+    return pg_loss, metrics
+
+
+def ppo_loss_torch(
+    logp_train,
+    logp_rollout,
+    advantages,
+    mask,
+    clip_eps: float = 0.1,
+):
+    """Differentiable token-level PPO clipped surrogate loss.
+
+    Computes per-token importance ratio r_t = exp(logp_train_t - logp_rollout_t)
+    and applies advantage-aware PPO clipping:
+        L = -sum(min(r_t * A_t, clip(r_t, 1 - eps, 1 + eps) * A_t) * mask) / sum(mask)
+    """
+    import torch
+
+    tok_count = mask.sum().clamp(min=1.0)
+    log_ratio = (logp_train - logp_rollout).clamp(-20.0, 20.0)
+    ratio = torch.exp(log_ratio)
+    ratio_clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
+    surr1 = ratio * advantages
+    surr2 = ratio_clipped * advantages
+    pg_loss = -(torch.minimum(surr1, surr2) * mask).sum() / tok_count
+
+    active_clipped = (surr2 < surr1).to(mask.dtype)
+    metrics = {
+        "pg_loss": float(pg_loss.detach().item()),
+        "kl_loss": 0.0,
+        "tis_clip_frac": float((active_clipped * mask).sum().item() / tok_count.item()),
+        "mean_is_ratio": float((ratio.detach() * mask).sum().item() / tok_count.item()),
+        "max_is_ratio": float(ratio.detach().max().item()),
     }
     return pg_loss, metrics

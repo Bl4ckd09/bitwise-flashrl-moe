@@ -13,7 +13,7 @@ This repo ports the dense [bitwise-flashrl](https://github.com/Bl4ckd09/bitwise-
 5. Zero-copy shared GPU weights and co-resident HBM speed up end-to-end GRPO by 3.55x to 3.96x. Aliasing vLLM's GPU weights directly removes CPU offload and sleep-mode PCIe copies, dropping 1024-token step time from `44.8s` to `12.6s` (BF16 `bitwise`), `41.0s` to `10.5s` (`fp8_rr` with 6,144 experts syncing in `0.166s`, 40.6x faster than `6.73s`), and `11.3s` in `bitwise_fp8`.
 6. **`bitwise_fp8` hits exact `KL = 0.0` and 0.0% flips in FP8 across 100 live RL steps at 29.0 GiB model VRAM.** Wrapping vLLM's live `CutlassFp8LinearKernel` and `FusedMoEKernel` in custom autograd functions with Straight-Through Estimator (STE) BF16/grouped-GEMM backward, and disabling Inductor norm fusion while keeping `FULL_DECODE_ONLY` CUDA graphs, sustains `kl_k3 = 0.0` and `0.0%` flips at `948.6 tok/s` (`11.3s/step`, `0.029s` live FP8 sync) and lifts fair BF16 MATH-500 accuracy from 34.7% to 50.7% (+16.0 pts, 1 seed `s42`).
 7. Unfreezing all 6,144 experts (`expert_lora_rank=8`) over 100 steps pushes BF16 `bitwise` to 55.3% (+20.7 pts over 34.7% base), and raising `max_tokens` to 2048 with Dr. GRPO lifts the base model to 45.3% (+10.6 pts) and both `bitwise` and `fp8_rr` to 52.7% after 60 steps.
-8. **Under 4 PPO mini-epochs (`lr=8e-5`, 40 steps), `bitwise_fp8` + GSPO reaches 57.8% +/- 13.1% across 3 seeds at 1024 tokens (`66.0 / 64.7 / 42.7%`, 0/3 collapses) and 76.7% (115/150, +31.3 pts over 45.3% base, `boxed_frac=93.3%`, 764 avg tokens) at 2048 tokens (`lr=5e-5`, 14.3 min, `s42`, 29.0 GiB model VRAM).** Under the exact same 1024-token off-policy stress test (`s42`), `fp8_tis`, `fp8_rr`, and unclipped `bitwise_fp8` all collapse to 0.0%, showing that bitwise `KL = 0.0` and sequence-level GSPO trust-region clipping are complementary.
+8. **Matched 2x2 ablation at 2048 tokens (`exp=0`, `lr=5e-5`, 4 PPO epochs) isolates both effects: GSPO lifts standard FP8 from 36.7% to 75.3% (+38.7 pts), while `bitwise_fp8` (`KL=0.0`) rescues token PPO from 36.7% to 68.0% (+31.3 pts) and reaches 72.7% +/- 5.8% across 3 seeds on MATH-500 (`76.7 / 75.3 / 66.0%`) plus 91.6% +/- 2.7% on external GSM8K (`94.0 / 92.0 / 88.7%`) at 29.0 GiB model VRAM.** Under the earlier 1024-token off-policy stress test (`lr=8e-5`), `fp8_tis`, `fp8_rr`, and unclipped `bitwise_fp8` all collapsed to 0.0%, while 3-seed `bitwise_fp8` + GSPO averaged 57.8% +/- 13.1% (0/3 collapses).
 
 ## Phase 1 Static Mismatch, Batch Invariance, and 48-Layer Routing Flips
 
@@ -139,6 +139,23 @@ Second, combining bitwise FP8 alignment (`kl_k3 = 0.0` at mini-epoch 0) with seq
 
 ![Off-policy GSPO stress test](results/charts/moe_offpolicy_gspo_stress.png)
 
+## Matched 2x2 Ablation and External GSM8K Transfer (`max_tokens=2048`)
+
+To isolate how much of the 76.7% 2048-token gain came from `KL = 0.0` bitwise alignment versus sequence-level GSPO clipping, we ran a matched 2x2 ablation with identical attention + router LoRA (`exp=0`), `lr=5e-5`, 4 PPO epochs, `clip_eps=0.1`, 40 steps, and `seed=42`, comparing `bitwise_fp8` against standard FP8 and sequence-level GSPO against advantage-aware token-level PPO (`ppo_loss_torch`):
+
+| 2x2 Cell (`max_tokens=2048`, `exp=0`, `lr=5e-5`, 4 ep, `s42`) | Fair BF16 MATH-500 (base 45.3%) | Boxed Frac | Avg Eval Tok | Mean `kl_k3` | Model VRAM |
+|---|---:|---:|---:|---:|---:|
+| Standard FP8 + Token PPO (`clip=0.1`) | 36.7% (55/150, -8.7) | 48.7% | 1,937 | 2.48e-3 | 90 GiB |
+| `bitwise_fp8` + Token PPO (`clip=0.1`) | 68.0% (102/150, +22.7) | 86.0% | 876 | 0.0 | 29 GiB |
+| Standard FP8 + GSPO (`clip=0.1`) | 75.3% (113/150, +30.0) | 92.7% | 1,249 | 2.24e-3 | 90 GiB |
+| `bitwise_fp8` + GSPO (`clip=0.1`) | 76.7% (115/150, +31.3) | 93.3% | 764 | 0.0 | 29 GiB |
+
+Under token-level PPO clipping, standard FP8 (`kl_k3 = 2.48e-3`) degrades below the 45.3% base to 36.7%, whereas `bitwise_fp8` (`kl_k3 = 0.0`) rescues token PPO by 31.3 pts to 68.0%. Under sequence-level GSPO, geometric-mean sequence ratios absorb per-token FP8 noise and lift standard FP8 to 75.3%, while `bitwise_fp8` + GSPO reaches 76.7% using 3.1x less model VRAM (29 vs 90 GiB) and 1.6x shorter reasoning chains (764 vs 1,249 tokens).
+
+Replicating `bitwise_fp8` + GSPO across 3 seeds (`s42/s43/s44`, 120 total steps, `kl_k3 = 0.0` throughout) gave 72.7% +/- 5.8% on MATH-500 (`76.7 / 75.3 / 66.0%`, `boxed=93.8% +/- 0.4%`, 734 avg tokens, 0/3 collapses). On the locked external `openai/gsm8k` test set (`n=150`, `max_tokens=1024`, zero GSM8K training), the same 3 checkpoints jumped from 44.7% base to 91.6% +/- 2.7% (`94.0 / 92.0 / 88.7%`, 100.0% boxed on all 3 seeds, 261 vs 1,003 avg tokens).
+
+![Matched 2x2 ablation and 3-seed transfer](results/charts/moe_2x2_ablation_2048.png)
+
 ## Reproducing
 
 Run CPU unit tests locally:
@@ -186,14 +203,14 @@ python3 scripts/plot_results.py
 
 - `src/bitwise_flashrl_moe/bitwise_qwen3_moe.py`: Differentiable batch-invariant Qwen3-MoE LoRA trainer (BF16 and zero-copy FP8 STE, grouped-GEMM backward, Routing Replay)
 - `src/bitwise_flashrl_moe/metrics.py`: Logprob mismatch (`kl_k1`, `kl_k3`, IS ratios) and top-k expert flip metrics
-- `src/bitwise_flashrl_moe/grpo.py`: Verifiable math reward, GRPO and Dr. GRPO advantages, FlashRL TIS loss, and sequence-level GSPO loss
+- `src/bitwise_flashrl_moe/grpo.py`: Verifiable math reward, GRPO and Dr. GRPO advantages, FlashRL TIS loss, token PPO loss, and sequence-level GSPO loss
 - `scripts/check_moe_mismatch.py`: Phase 1 static mismatch, BS=1 vs BS=8 invariance, and 48-layer routing flip audit
 - `scripts/verify_bitwise_moe.py`: Phase 2 BF16 `KL = 0.0`, `0.0%` flip, and backward gradient verifier
 - `scripts/verify_bitwise_fp8_moe.py`: Phase 2 FP8 `KL = 0.0` and per-layer routing flip diagnostic
 - `scripts/train_grpo_moe.py`: Single-H200 LoRA GRPO loop with zero-copy BF16/FP8, co-resident HBM, and live FP8 sync
-- `scripts/eval_moe_bf16.py`: Single-load deterministic BF16 evaluator for base + saved attention/router/expert LoRA checkpoints
+- `scripts/eval_moe_bf16.py`: Single-load deterministic BF16 evaluator for MATH-500 and external GSM8K across base + saved LoRA checkpoints
 - `scripts/bench_moe_speedup.py`: Grouped-GEMM backward + packed batching microbenchmark and 48-layer speedup check
 - `scripts/verify_expert_lora.py`: Numerical check of grouped-GEMM `grad_w13`/`grad_w2` and vLLM FP8 expert layout inspector
-- `scripts/plot_results.py`: Generates all 5 charts under `results/charts/`
+- `scripts/plot_results.py`: Generates all 6 charts under `results/charts/`
 - `modal_app.py`: Modal 1x H200 entrypoints for all phases
 - `tests/`: Unit tests for metrics, GRPO/Dr. GRPO/TIS/GSPO loss, zero-copy pointer aliasing, and FP8 STE autograd

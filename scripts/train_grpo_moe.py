@@ -24,6 +24,7 @@ from bitwise_flashrl_moe.grpo import (
     gspo_loss_torch,
     math_reward,
     normalize_answer,
+    ppo_loss_torch,
 )
 from bitwise_flashrl_moe.metrics import compute_expert_flip_rate, compute_logprob_mismatch
 
@@ -262,7 +263,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--router-lora-rank", type=int, default=8)
     p.add_argument("--expert-lora-rank", type=int, default=0)
     p.add_argument("--tis-clip", type=float, default=2.0)
-    p.add_argument("--loss-type", choices=("grpo", "dr_grpo", "gspo"), default="grpo")
+    p.add_argument("--loss-type", choices=("grpo", "dr_grpo", "gspo", "ppo"), default="grpo")
     p.add_argument("--ppo-epochs", type=int, default=1)
     p.add_argument("--gspo-clip-eps", type=float, default=0.1)
     p.add_argument("--format-bonus", type=float, default=0.1)
@@ -539,6 +540,14 @@ def main() -> None:
                         mask_t = torch.ones_like(train_lps)
                         if use_gspo:
                             loss, m = gspo_loss_torch(
+                                train_lps,
+                                roll_t,
+                                adv_t,
+                                mask_t,
+                                clip_eps=args.gspo_clip_eps,
+                            )
+                        elif args.loss_type == "ppo":
+                            loss, m = ppo_loss_torch(
                                 train_lps,
                                 roll_t,
                                 adv_t,

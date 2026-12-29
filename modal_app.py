@@ -240,8 +240,9 @@ def run_eval_moe_bf16(
     eval_samples: int = 150,
     max_tokens: int = 1024,
     checkpoint_dir: str = "/data/checkpoints",
+    dataset: str = "math500",
 ) -> dict:
-    out_path = Path("/data/results") / "eval_bf16_math500_summary.json"
+    out_path = Path("/data/results") / f"eval_bf16_{dataset}_summary.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PYTHONPATH"] = "/app/src"
@@ -251,6 +252,8 @@ def run_eval_moe_bf16(
             "/app/scripts/eval_moe_bf16.py",
             "--model",
             model,
+            "--dataset",
+            dataset,
             "--checkpoint-dir",
             checkpoint_dir,
             "--eval-samples",
@@ -349,6 +352,7 @@ def main(
     prompts_file: str = "",
     ckpt_dir: str = "/data/checkpoints",
     eval_bf16: bool = False,
+    eval_dataset: str = "math500",
     bench_speedup: bool = False,
     verify_expert_lora: bool = False,
     verify_bitwise_fp8: bool = False,
@@ -420,9 +424,10 @@ def main(
             eval_samples=n_eval,
             max_tokens=eval_max_tokens,
             checkpoint_dir=ckpt_dir,
+            dataset=eval_dataset,
         )
         tag_sfx = f"_{out_tag}" if out_tag else ""
-        local_out = ROOT / "results" / f"eval_bf16_math500{tag_sfx}_summary.json"
+        local_out = ROOT / "results" / f"eval_bf16_{eval_dataset}{tag_sfx}_summary.json"
         local_out.parent.mkdir(parents=True, exist_ok=True)
         local_out.write_text(json.dumps(report, indent=2) + "\n")
         print(f"Saved summary to {local_out}")
