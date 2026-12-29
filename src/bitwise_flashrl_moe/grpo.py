@@ -169,6 +169,7 @@ def gspo_loss_torch(
     pg_loss = -torch.minimum(surr1, surr2)
 
     s_val = float(s_i.detach().item())
+    abs_log_val = float(log_ratio_seq.detach().abs().item())
     is_clipped = 1.0 if float(surr2.detach().item()) < float(surr1.detach().item()) else 0.0
     metrics = {
         "pg_loss": float(pg_loss.detach().item()),
@@ -176,6 +177,7 @@ def gspo_loss_torch(
         "tis_clip_frac": is_clipped,
         "mean_is_ratio": s_val,
         "max_is_ratio": s_val,
+        "mean_abs_log_ratio": abs_log_val,
     }
     return pg_loss, metrics
 
@@ -204,14 +206,34 @@ def ppo_loss_torch(
     pg_loss = -(torch.minimum(surr1, surr2) * mask).sum() / tok_count
 
     active_clipped = (surr2 < surr1).to(mask.dtype)
+    abs_log_mean = float((log_ratio.detach().abs() * mask).sum().item() / tok_count.item())
     metrics = {
         "pg_loss": float(pg_loss.detach().item()),
         "kl_loss": 0.0,
         "tis_clip_frac": float((active_clipped * mask).sum().item() / tok_count.item()),
         "mean_is_ratio": float((ratio.detach() * mask).sum().item() / tok_count.item()),
         "max_is_ratio": float(ratio.detach().max().item()),
+        "mean_abs_log_ratio": abs_log_mean,
     }
     return pg_loss, metrics
+
+
+def should_stop_ppo_epochs(
+    clip_frac: float,
+    mean_abs_log_ratio: float,
+    max_clip_frac: float = 0.25,
+    target_kl: float = 0.02,
+) -> tuple[bool, str | None]:
+    """Adaptive PPO/GSPO mini-epoch early-stopping rule.
+
+    Stops reusing the current rollout batch once either the advantage-aware clip fraction
+    reaches max_clip_frac or the mean sequence/token |log ratio| reaches target_kl.
+    """
+    if max_clip_frac > 0.0 and clip_frac >= max_clip_frac:
+        return True, "clip_frac"
+    if target_kl > 0.0 and mean_abs_log_ratio >= target_kl:
+        return True, "target_kl"
+    return False, None
 
 
 def filter_active_prompt_groups(

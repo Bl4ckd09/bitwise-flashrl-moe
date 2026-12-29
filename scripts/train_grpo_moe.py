@@ -27,6 +27,7 @@ from bitwise_flashrl_moe.grpo import (
     math_reward,
     normalize_answer,
     ppo_loss_torch,
+    should_stop_ppo_epochs,
 )
 from bitwise_flashrl_moe.metrics import compute_expert_flip_rate, compute_logprob_mismatch
 
@@ -211,13 +212,29 @@ def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trai
                     routed = vllm_model.model.layers[i].mlp.experts.routed_experts
                     dev = routed.w13_weight.device
                     scale_l = t_layer.expert_lora_scale
-                    w13_base = t_layer.w13.to(dev, non_blocking=True)
+                    base_cpu = t_layer.__dict__.get("_base_fp8_experts_cpu")
+                    if base_cpu is not None:
+                        w13_q = base_cpu["w13"].to(dev, non_blocking=True)
+                        w13_s = base_cpu["w13_scale"].to(dev, non_blocking=True)
+                        if w13_s.ndim == 1:
+                            w13_s = w13_s.view(-1, 1, 1)
+                        w13_base = w13_q.to(torch.bfloat16) * w13_s.to(torch.bfloat16)
+                        del w13_q, w13_s
+                        w2_q = base_cpu["w2"].to(dev, non_blocking=True)
+                        w2_s = base_cpu["w2_scale"].to(dev, non_blocking=True)
+                        if w2_s.ndim == 1:
+                            w2_s = w2_s.view(-1, 1, 1)
+                        w2_base = w2_q.to(torch.bfloat16) * w2_s.to(torch.bfloat16)
+                        del w2_q, w2_s
+                    else:
+                        w13_base = t_layer.w13.to(dev, non_blocking=True)
+                        w2_base = t_layer.w2.to(dev, non_blocking=True)
+
                     a13 = t_layer.expert_lora_A13.to(dev, non_blocking=True)
                     b13 = t_layer.expert_lora_B13.to(dev, non_blocking=True)
                     w13_eff = w13_base + torch.bmm(b13, a13) * scale_l
                     del w13_base, a13, b13
 
-                    w2_base = t_layer.w2.to(dev, non_blocking=True)
                     a2 = t_layer.expert_lora_A2.to(dev, non_blocking=True)
                     b2 = t_layer.expert_lora_B2.to(dev, non_blocking=True)
                     w2_eff = w2_base + torch.bmm(b2, a2) * scale_l
@@ -268,6 +285,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--loss-type", choices=("grpo", "dr_grpo", "gspo", "ppo"), default="grpo")
     p.add_argument("--ppo-epochs", type=int, default=1)
     p.add_argument("--gspo-clip-eps", type=float, default=0.1)
+    p.add_argument(
+        "--adaptive-ppo-epochs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Early-stop PPO/GSPO mini-epochs when clip_frac or mean |log ratio| hits threshold.",
+    )
+    p.add_argument("--max-clip-frac", type=float, default=0.25)
+    p.add_argument("--target-kl", type=float, default=0.02)
     p.add_argument("--format-bonus", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gpu-mem-util", type=float, default=0.85)
@@ -310,7 +335,10 @@ def main() -> None:
     torch.manual_seed(args.seed)
     data = load_math_dataset(args.prompts, args.seed, split="train")
 
-    use_zero_copy = bool(args.zero_copy and args.mode in ("bitwise", "bitwise_fp8") and args.expert_lora_rank == 0)
+    use_zero_copy = bool(
+        args.zero_copy
+        and (args.mode == "bitwise_fp8" or (args.mode == "bitwise" and args.expert_lora_rank == 0))
+    )
     use_coresident_fp8 = bool(args.zero_copy and is_fp8 and not use_zero_copy)
     use_sleep_offload = not (use_zero_copy or use_coresident_fp8)
 
@@ -363,6 +391,7 @@ def main() -> None:
                 lora_rank=args.lora_rank,
                 lora_alpha=float(args.lora_alpha),
                 router_lora_rank=args.router_lora_rank,
+                expert_lora_rank=args.expert_lora_rank,
             )
 
         llm.apply_model(_build_zero_copy)
@@ -547,12 +576,13 @@ def main() -> None:
         loss_accum = 0.0
         clip_frac_accum = 0.0
         mean_ratio_accum = 0.0
+        abs_log_ratio_accum = 0.0
         max_ratio = 0.0
         n_active = 0
         use_gspo = (args.mode == "fp8_gspo") or (args.loss_type == "gspo")
 
         def _process_packed_group(items: list[tuple[dict, float]], requires_grad: bool, log_metrics: bool) -> None:
-            nonlocal loss_accum, clip_frac_accum, mean_ratio_accum, max_ratio, n_active
+            nonlocal loss_accum, clip_frac_accum, mean_ratio_accum, abs_log_ratio_accum, max_ratio, n_active
             if not items:
                 return
             seq_tensors = [
@@ -673,6 +703,7 @@ def main() -> None:
                         loss_accum += m["pg_loss"]
                         clip_frac_accum += m["tis_clip_frac"]
                         mean_ratio_accum += m["mean_is_ratio"]
+                        abs_log_ratio_accum += m.get("mean_abs_log_ratio", 0.0)
                         max_ratio = max(max_ratio, m["max_is_ratio"])
                         n_active += 1
                     offset += sl
@@ -700,10 +731,16 @@ def main() -> None:
         active_items = [(t, a) for t, a in non_empty if a != 0.0]
         inactive_items = [(t, a) for t, a in non_empty if a == 0.0]
 
+        ppo_epochs_run = 0
+        ppo_stop_reason: str | None = None
+        epoch_clip_fracs: list[float] = []
+        epoch_abs_log_ratios: list[float] = []
         for ppo_ep in range(max(args.ppo_epochs, 1)):
             optimizer.zero_grad(set_to_none=True)
             log_m = (ppo_ep == 0)
             ep_active_before = n_active
+            ep_clip_before = clip_frac_accum
+            ep_abs_log_before = abs_log_ratio_accum
             if args.pack_batch:
                 for chunk in _chunk_by_tokens(active_items):
                     _process_packed_group(chunk, requires_grad=True, log_metrics=log_m)
@@ -716,12 +753,33 @@ def main() -> None:
                         continue
                     _process_packed_group([(traj, adv)], requires_grad=(adv != 0.0), log_metrics=log_m)
 
-            if n_active > ep_active_before:
+            ep_count = n_active - ep_active_before
+            if ep_count > 0:
+                ep_clip = (clip_frac_accum - ep_clip_before) / ep_count
+                ep_abs_log = (abs_log_ratio_accum - ep_abs_log_before) / ep_count
+                epoch_clip_fracs.append(ep_clip)
+                epoch_abs_log_ratios.append(ep_abs_log)
+
+                # Reject an over-threshold update before applying it; epoch 0 always steps.
+                if args.adaptive_ppo_epochs and ppo_ep > 0:
+                    stop_now, reason = should_stop_ppo_epochs(
+                        ep_clip,
+                        ep_abs_log,
+                        max_clip_frac=args.max_clip_frac,
+                        target_kl=args.target_kl,
+                    )
+                    if stop_now:
+                        ppo_stop_reason = reason
+                        optimizer.zero_grad(set_to_none=True)
+                        break
+
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in trainer.parameters() if p.requires_grad],
                     max_norm=1.0,
                 )
                 optimizer.step()
+                ppo_epochs_run += 1
+
                 # bitwise_fp8 reads vLLM's FP8 weights directly in forward, so sync between mini-epochs.
                 if args.mode == "bitwise_fp8" and (ppo_ep + 1) < args.ppo_epochs:
                     mid_weights = [
@@ -783,6 +841,10 @@ def main() -> None:
             "mean_is_ratio": mean_ratio_accum / max(n_active, 1),
             "max_is_ratio": max_ratio,
             "pg_loss": loss_accum / max(n_active, 1),
+            "ppo_epochs_run": ppo_epochs_run,
+            "ppo_stop_reason": ppo_stop_reason,
+            "epoch_clip_fracs": epoch_clip_fracs,
+            "epoch_abs_log_ratios": epoch_abs_log_ratios,
         }
         step_records.append(rec)
         with log_path.open("a") as f:
@@ -790,7 +852,7 @@ def main() -> None:
         print(
             f"[step {step}/{args.steps}] mode={args.mode} rew={rec['mean_reward']:.3f} "
             f"boxed={rec['boxed_frac']:.3f} tok/s={rec['rollout_tok_per_sec']:.1f} "
-            f"kl_k3={kl_k3:.2e} max_diff={max_abs_diff:.3f} "
+            f"kl_k3={kl_k3:.2e} ep={ppo_epochs_run}/{args.ppo_epochs}({ppo_stop_reason or 'full'}) "
             f"act={dapo_groups_active}/{dapo_groups_generated} "
             f"hbm={peak_hbm_gb:.1f}GB sync={sync_sec:.2f}s",
             flush=True,
@@ -819,6 +881,9 @@ def main() -> None:
         "lm_head_chunk_size": args.lm_head_chunk_size,
         "dapo_dynamic_sampling": args.dapo_dynamic_sampling,
         "dapo_oversample_factor": args.dapo_oversample_factor,
+        "adaptive_ppo_epochs": args.adaptive_ppo_epochs,
+        "max_clip_frac": args.max_clip_frac,
+        "target_kl": args.target_kl,
         "lora_rank": args.lora_rank,
         "router_lora_rank": args.router_lora_rank,
         "expert_lora_rank": args.expert_lora_rank,
@@ -829,6 +894,12 @@ def main() -> None:
         "max_peak_hbm_gb": max((r["peak_hbm_gb"] for r in step_records), default=0.0),
         "mean_dapo_zero_var_frac": (
             sum(r["dapo_zero_var_frac"] for r in step_records) / max(len(step_records), 1)
+        ),
+        "mean_ppo_epochs_run": (
+            sum(r["ppo_epochs_run"] for r in step_records) / max(len(step_records), 1)
+        ),
+        "early_stop_frac": (
+            sum(1 for r in step_records if r["ppo_stop_reason"] is not None) / max(len(step_records), 1)
         ),
         "mean_kl_k3": sum(r["kl_k3"] for r in step_records) / max(len(step_records), 1),
         "max_abs_diff": max((r["max_abs_diff"] for r in step_records), default=0.0),
