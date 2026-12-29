@@ -381,6 +381,87 @@ def plot_offpolicy_gspo_stress() -> Path:
     return out
 
 
+def plot_2x2_ablation_2048() -> Path:
+    ev_2x2 = json.loads((RESULTS / "eval_bf16_math500_2x2_2048_summary.json").read_text())
+    ev_m3 = json.loads((RESULTS / "eval_bf16_math500_bitwise_fp8_gspo_2048_3seed_summary.json").read_text())
+    ev_g3 = json.loads((RESULTS / "eval_bf16_gsm8k_bitwise_fp8_gspo_2048_3seed_summary.json").read_text())
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.4), dpi=180)
+
+    # Left panel: Matched 2x2 at 2048 tokens (exp=0, lr=5e-5, 4 PPO epochs, s42)
+    c_labels = [
+        "Std FP8\n+ Token PPO",
+        "Bitwise FP8\n+ Token PPO",
+        "Std FP8\n+ GSPO",
+        "Bitwise FP8\n+ GSPO",
+    ]
+    c_accs = [
+        ev_2x2["by_mode"]["fp8_tis"]["accuracy_mean"] * 100.0,
+        ev_2x2["by_mode"]["bitwise_fp8"]["accuracy_mean"] * 100.0,
+        ev_2x2["by_mode"]["fp8_gspo"]["accuracy_mean"] * 100.0,
+        ev_m3["runs"][0]["accuracy"] * 100.0,
+    ]
+    c_toks = [
+        next(r for r in ev_2x2["runs"] if r["mode"] == "fp8_tis")["total_tokens"] / 150.0,
+        next(r for r in ev_2x2["runs"] if r["mode"] == "bitwise_fp8")["total_tokens"] / 150.0,
+        next(r for r in ev_2x2["runs"] if r["mode"] == "fp8_gspo")["total_tokens"] / 150.0,
+        ev_m3["runs"][0]["total_tokens"] / 150.0,
+    ]
+    c_colors = ["#E45756", "#F58518", "#4C78A8", "#54A24B"]
+    base_2048 = ev_2x2["base"]["accuracy"] * 100.0
+    x0 = np.arange(len(c_labels))
+    bars0 = axes[0].bar(x0, c_accs, color=c_colors, width=0.56)
+    axes[0].axhline(base_2048, color="#333333", linestyle="--", linewidth=1.3, label=f"Base 2048 ({base_2048:.1f}%)")
+    axes[0].set_xticks(x0)
+    axes[0].set_xticklabels(c_labels, fontsize=8.3)
+    axes[0].set_ylabel("Fair BF16 MATH-500 Accuracy (%)")
+    axes[0].set_title("Matched 2x2 Ablation (2048 tok, exp=0, lr=5e-5, s42)")
+    axes[0].set_ylim(25, 88)
+    axes[0].grid(axis="y", linestyle="--", alpha=0.35)
+    axes[0].legend(fontsize=8.0, loc="upper left")
+    for b, val, tok in zip(bars0, c_accs, c_toks):
+        axes[0].text(
+            b.get_x() + b.get_width() / 2,
+            val + 1.2,
+            f"{val:.1f}%\n({tok:.0f} tok)",
+            ha="center",
+            va="bottom",
+            fontsize=7.8,
+        )
+
+    # Right panel: 3-seed MATH-500 (2048) & External GSM8K (1024, zero GSM8K training)
+    b_labels = ["MATH-500\nBase", "MATH-500\nBitwise+GSPO\n(3 seeds)", "GSM8K (ext)\nBase", "GSM8K (ext)\nBitwise+GSPO\n(3 seeds)"]
+    m_mean = ev_m3["by_mode"]["bitwise_fp8"]["accuracy_mean"] * 100.0
+    m_std = ev_m3["by_mode"]["bitwise_fp8"]["accuracy_std"] * 100.0
+    m_seeds = [r["accuracy"] * 100.0 for r in ev_m3["runs"]]
+    g_mean = ev_g3["by_mode"]["bitwise_fp8"]["accuracy_mean"] * 100.0
+    g_std = ev_g3["by_mode"]["bitwise_fp8"]["accuracy_std"] * 100.0
+    g_seeds = [r["accuracy"] * 100.0 for r in ev_g3["runs"]]
+
+    b_vals = [ev_m3["base"]["accuracy"] * 100.0, m_mean, ev_g3["base"]["accuracy"] * 100.0, g_mean]
+    b_errs = [0.0, m_std, 0.0, g_std]
+    b_colors = ["#9E9E9E", "#54A24B", "#9E9E9E", "#2E7D32"]
+    x1 = np.arange(len(b_labels))
+    bars1 = axes[1].bar(x1, b_vals, yerr=b_errs, capsize=4, color=b_colors, width=0.55)
+    axes[1].scatter([1] * len(m_seeds), m_seeds, color="#1F1F1F", s=26, zorder=5)
+    axes[1].scatter([3] * len(g_seeds), g_seeds, color="#1F1F1F", s=26, zorder=5)
+    axes[1].set_xticks(x1)
+    axes[1].set_xticklabels(b_labels, fontsize=8.0)
+    axes[1].set_ylabel("Fair BF16 Accuracy (%, n=150)")
+    axes[1].set_title("3-Seed Replication & External GSM8K Transfer (29 GiB)")
+    axes[1].set_ylim(25, 105)
+    axes[1].grid(axis="y", linestyle="--", alpha=0.35)
+    for xi, val, err in zip(x1, b_vals, b_errs):
+        lbl = f"{val:.1f}%\n(+/-{err:.1f})" if err > 0 else f"{val:.1f}%"
+        axes[1].text(xi, val + err + 1.5, lbl, ha="center", va="bottom", fontsize=8.0)
+
+    fig.tight_layout()
+    out = CHARTS / "moe_2x2_ablation_2048.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
 def main() -> None:
     CHARTS.mkdir(parents=True, exist_ok=True)
     p1 = plot_routing_flips_by_depth()
@@ -388,11 +469,13 @@ def main() -> None:
     p3 = plot_speedup_and_exp_lora()
     p4 = plot_zero_copy_and_bitwise_fp8()
     p5 = plot_offpolicy_gspo_stress()
+    p6 = plot_2x2_ablation_2048()
     print(f"Saved {p1}")
     print(f"Saved {p2}")
     print(f"Saved {p3}")
     print(f"Saved {p4}")
     print(f"Saved {p5}")
+    print(f"Saved {p6}")
 
 
 if __name__ == "__main__":

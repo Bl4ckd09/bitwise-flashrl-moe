@@ -124,6 +124,30 @@ def test_gspo_sequence_level_is_and_ppo_clipping():
 
     # 3. Negative advantage NOT clipped when s_i > 1 + eps -> nonzero gradient pushing prob down
     lp_neg = torch.tensor([0.0, 0.0], requires_grad=True)
-    loss_neg, _ = gspo_loss_torch(lp_neg, roll_lo, -torch.ones(2), torch.ones(2), clip_eps=0.1)
+    loss_neg, m_neg = gspo_loss_torch(lp_neg, roll_lo, -torch.ones(2), torch.ones(2), clip_eps=0.1)
+    assert m_neg["tis_clip_frac"] == 0.0
     loss_neg.backward()
     assert (lp_neg.grad > 0).all()
+
+
+def test_ppo_token_level_clipping_advantage_aware():
+    from bitwise_flashrl_moe.grpo import ppo_loss_torch
+
+    # Token 0: r=exp(0.5)>1.1 with adv=+1 -> clipped (zero grad); Token 1: r=1.0 -> unclipped
+    lp = torch.tensor([0.0, -1.0], requires_grad=True)
+    roll = torch.tensor([-0.5, -1.0])
+    adv = torch.tensor([1.0, 1.0])
+    mask = torch.ones(2)
+    loss, m = ppo_loss_torch(lp, roll, adv, mask, clip_eps=0.1)
+    assert m["tis_clip_frac"] == pytest.approx(0.5)
+    loss.backward()
+    assert lp.grad[0].item() == pytest.approx(0.0)
+    assert lp.grad[1].item() == pytest.approx(-0.5)
+
+    # Same ratios with negative advantage -> neither token clipped
+    lp2 = torch.tensor([0.0, -1.0], requires_grad=True)
+    loss2, m2 = ppo_loss_torch(lp2, roll, -adv, mask, clip_eps=0.1)
+    assert m2["tis_clip_frac"] == pytest.approx(0.0)
+    loss2.backward()
+    assert lp2.grad[0].item() > 0.0
+    assert lp2.grad[1].item() > 0.0
