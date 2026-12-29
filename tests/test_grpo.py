@@ -151,3 +151,33 @@ def test_ppo_token_level_clipping_advantage_aware():
     loss2.backward()
     assert lp2.grad[0].item() > 0.0
     assert lp2.grad[1].item() > 0.0
+
+
+def test_filter_active_prompt_groups():
+    from bitwise_flashrl_moe.grpo import filter_active_prompt_groups
+
+    # Group 0: all 0s (inactive), Group 1: mixed (active), Group 2: all 1s (inactive), Group 3: mixed (active)
+    rewards = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 1.0, 1.0, 1.0, 1.0, 0.1, 0.0, 0.0, 0.0]
+    active, zero_var = filter_active_prompt_groups(rewards, group_size=4)
+    assert active == [1, 3]
+    assert zero_var == [0, 2]
+
+
+def test_chunked_lm_head_logprobs_matches_full_and_grads():
+    import torch.nn.functional as F
+    from bitwise_flashrl_moe.grpo import chunked_lm_head_logprobs
+
+    torch.manual_seed(0)
+    n_tok, hidden, vocab = 25, 16, 64
+    h_ref = torch.randn(n_tok, hidden, dtype=torch.float32, requires_grad=True)
+    h_chk = h_ref.detach().clone().requires_grad_(True)
+    w = torch.randn(vocab, hidden, dtype=torch.float32)
+    targets = torch.randint(0, vocab, (n_tok,), dtype=torch.long)
+
+    ref_lps = F.log_softmax(F.linear(h_ref, w).float(), dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    chk_lps = chunked_lm_head_logprobs(h_chk, w, targets, chunk_size=7)
+
+    assert torch.allclose(chk_lps, ref_lps, atol=1e-6, rtol=0.0)
+    ref_lps.sum().backward()
+    chk_lps.sum().backward()
+    assert torch.allclose(h_chk.grad, h_ref.grad, atol=1e-5, rtol=0.0)

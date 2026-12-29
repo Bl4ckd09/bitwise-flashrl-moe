@@ -212,3 +212,73 @@ def ppo_loss_torch(
         "max_is_ratio": float(ratio.detach().max().item()),
     }
     return pg_loss, metrics
+
+
+def filter_active_prompt_groups(
+    rewards: Sequence[float],
+    group_size: int,
+    eps: float = 1e-8,
+) -> tuple[list[int], list[int]]:
+    """Partition prompt group indices into active (non-zero reward variance) and zero-variance.
+
+    Used by DAPO dynamic sampling to discard all-correct and all-wrong groups that
+    would produce zero advantages and zero gradient signal.
+    """
+    if group_size <= 0:
+        raise ValueError("group_size must be positive.")
+    if len(rewards) % group_size != 0:
+        raise ValueError(
+            f"len(rewards)={len(rewards)} must be divisible by group_size={group_size}"
+        )
+    active: list[int] = []
+    zero_var: list[int] = []
+    num_groups = len(rewards) // group_size
+    for g in range(num_groups):
+        grp = [float(r) for r in rewards[g * group_size : (g + 1) * group_size]]
+        if (max(grp) - min(grp)) > eps:
+            active.append(g)
+        else:
+            zero_var.append(g)
+    return active, zero_var
+
+
+def chunked_lm_head_logprobs(
+    hidden_states,
+    lm_head_weight,
+    target_ids,
+    chunk_size: int = 1024,
+):
+    """Compute target token log-probabilities in chunks without materializing full (N, V) logits.
+
+    Under VLLM_BATCH_INVARIANT=1, F.linear is row-wise batch-invariant and F.log_softmax
+    is row-wise, so chunked log-probs are bit-exact to full-sequence logits while cutting
+    peak lm_head + log_softmax HBM from O(N * V) to O(chunk_size * V).
+    """
+    import torch
+    import torch.nn.functional as F
+    import torch.utils.checkpoint as ckpt
+
+    n_tokens = int(hidden_states.shape[0])
+    if n_tokens == 0:
+        return torch.empty((0,), dtype=torch.float32, device=hidden_states.device)
+    step = n_tokens if (chunk_size <= 0 or chunk_size >= n_tokens) else int(chunk_size)
+
+    def _chunk_fn(h_slice, w, t_slice):
+        logits = F.linear(h_slice, w)
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+        return log_probs.gather(-1, t_slice.unsqueeze(-1)).squeeze(-1)
+
+    use_ckpt = torch.is_grad_enabled() and (hidden_states.requires_grad or lm_head_weight.requires_grad)
+    out_chunks = []
+    for start in range(0, n_tokens, step):
+        end = min(start + step, n_tokens)
+        h_s = hidden_states[start:end]
+        t_s = target_ids[start:end]
+        if use_ckpt:
+            lp_s = ckpt.checkpoint(
+                _chunk_fn, h_s, lm_head_weight, t_s, use_reentrant=False
+            )
+        else:
+            lp_s = _chunk_fn(h_s, lm_head_weight, t_s)
+        out_chunks.append(lp_s)
+    return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=0)

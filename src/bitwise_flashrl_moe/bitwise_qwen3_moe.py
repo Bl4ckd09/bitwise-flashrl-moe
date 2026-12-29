@@ -1227,8 +1227,9 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
         seq_ids_list: list[torch.Tensor],
         forced_routed_experts: torch.Tensor | None = None,
         capture_routing: bool = False,
+        return_hidden_states: bool = False,
     ) -> torch.Tensor:
-        """Packed multi-sequence forward pass returning concatenated logits (total_tokens, vocab).
+        """Packed multi-sequence forward pass returning logits (total_tokens, vocab) or hidden states.
 
         Every sequence keeps its own rotary positions [0..L_b-1] and isolated causal
         attention via flash_attn_varlen_func (cu_seqlens + paged block_table, num_splits=1, fa_version=3),
@@ -1277,6 +1278,8 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
             hidden_states, _ = _BitwiseFusedAddRMSNormFn.apply(
                 hidden_states, residual, self.final_norm_w, self.eps
             )
+        if return_hidden_states:
+            return hidden_states
         return F.linear(hidden_states, self.lm_head_weight)
 
     def forward(
