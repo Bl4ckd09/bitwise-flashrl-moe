@@ -79,3 +79,22 @@ def test_grpo_tis_clip_none_and_clipped() -> None:
     assert clipped["tis_clip_frac"] == pytest.approx(1.0)
     assert clipped["mean_is_ratio"] == pytest.approx(raw_ratio)
     assert clipped["max_is_ratio"] == pytest.approx(raw_ratio)
+
+
+def test_dr_grpo_advantages_and_fixed_length_norm():
+    import torch
+    from bitwise_flashrl_moe.grpo import compute_group_advantages, grpo_tis_loss_torch
+
+    adv_dr = compute_group_advantages([1.0, 0.0, 0.0, 0.0], group_size=4, normalize_std=False)
+    assert abs(adv_dr[0] - 0.75) < 1e-6
+    assert abs(adv_dr[1] - (-0.25)) < 1e-6
+
+    lp = torch.tensor([-1.0, -1.0], requires_grad=True)
+    roll = lp.detach().clone()
+    adv = torch.tensor([1.0, 1.0])
+    mask = torch.tensor([1.0, 1.0])
+    loss_grpo, _ = grpo_tis_loss_torch(lp, roll, adv, mask, tis_clip=2.0, length_norm=None)
+    loss_dr, _ = grpo_tis_loss_torch(lp, roll, adv, mask, tis_clip=2.0, length_norm=2048.0)
+    # GRPO divides sum (2.0) by 2 -> 1.0; Dr. GRPO divides sum (2.0) by 2048.0
+    assert abs(loss_grpo.item() - 1.0) < 1e-5
+    assert abs(loss_dr.item() - (2.0 / 2048.0)) < 1e-7

@@ -38,6 +38,7 @@ image = (
     .add_local_file(ROOT / "scripts/eval_moe_bf16.py", "/app/scripts/eval_moe_bf16.py")
     .add_local_file(ROOT / "scripts/bench_moe_speedup.py", "/app/scripts/bench_moe_speedup.py")
     .add_local_file(ROOT / "scripts/verify_expert_lora.py", "/app/scripts/verify_expert_lora.py")
+    .add_local_file(ROOT / "scripts/verify_bitwise_fp8_moe.py", "/app/scripts/verify_bitwise_fp8_moe.py")
     .add_local_file(ROOT / "prompts_math.json", "/app/prompts_math.json")
 )
 
@@ -85,19 +86,28 @@ def run_moe_audit(
 @app.function(image=image, timeout=120)
 def inspect_moe_sources() -> str:
     import inspect
-    import vllm.model_executor.layers.fused_moe.fused_moe as fmoe_fn
-    import vllm.model_executor.layers.fused_moe.router.fused_topk_router as ftr
-    import vllm.model_executor.models.qwen3_moe as q3m
+    import vllm.config.vllm as vcfg
+    import vllm.model_executor.layers.quantization.fp8 as fp8_mod
 
-    lines = [
-        "=== fused_experts sig ===",
-        str(inspect.signature(fmoe_fn.fused_experts)),
-        "=== FusedTopKRouter ===",
-        inspect.getsource(ftr.FusedTopKRouter)[:2500],
-        "=== GateLinear.__init__ ===",
-        inspect.getsource(q3m.GateLinear.__init__)[:2500],
+    vcfg_lines = inspect.getsource(vcfg).splitlines()
+    bi_hits = [
+        f"{i+1}: {l}"
+        for i, l in enumerate(vcfg_lines)
+        if "BATCH_INVARIANT" in l or "batch_invariant" in l
     ]
-    return "\n".join(lines)
+    cls_names = [n for n in dir(fp8_mod) if "Online" in n or "Fp8" in n]
+    online_src = ""
+    for n in cls_names:
+        obj = getattr(fp8_mod, n)
+        if isinstance(obj, type) and hasattr(obj, "apply") and "Online" in n:
+            online_src += f"\n=== {n}.apply ===\n" + inspect.getsource(obj.apply)[:2000]
+    return "\n".join([
+        "=== vllm.config.vllm batch_invariant lines ===",
+        *bi_hits[:30],
+        "=== fp8_mod classes ===",
+        str(cls_names),
+        online_src,
+    ])
 
 
 @app.function(
@@ -152,6 +162,7 @@ def run_grpo_moe(
     group_size: int = 4,
     prompts_per_step: int = 2,
     tis_clip: float = 2.0,
+    loss_type: str = "grpo",
     lr: float = 2e-5,
     seed: int = 42,
     lora_rank: int = 32,
@@ -181,6 +192,8 @@ def run_grpo_moe(
         str(prompts_per_step),
         "--tis-clip",
         str(tis_clip),
+        "--loss-type",
+        loss_type,
         "--lr",
         str(lr),
         "--seed",
@@ -292,6 +305,19 @@ def run_verify_expert_lora() -> None:
     subprocess.run(["python", "/app/scripts/verify_expert_lora.py"], check=True, env=env)
 
 
+@app.function(
+    image=image,
+    gpu="H200",
+    volumes={"/data": DATA_VOL},
+    timeout=900,
+    retries=0,
+)
+def run_verify_bitwise_fp8() -> None:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(["python", "/app/scripts/verify_bitwise_fp8_moe.py"], check=True, env=env)
+
+
 @app.local_entrypoint()
 def main(
     model: str = "Qwen/Qwen3-30B-A3B",
@@ -306,6 +332,7 @@ def main(
     group_size: int = 4,
     prompts_per_step: int = 2,
     tis_clip: float = 2.0,
+    loss_type: str = "grpo",
     lr: float = 2e-5,
     seed: int = 42,
     lora_rank: int = 32,
@@ -316,6 +343,7 @@ def main(
     eval_bf16: bool = False,
     bench_speedup: bool = False,
     verify_expert_lora: bool = False,
+    verify_bitwise_fp8: bool = False,
     out_tag: str = "",
 ) -> None:
     if inspect_sources:
@@ -323,6 +351,9 @@ def main(
         return
     if verify_expert_lora:
         run_verify_expert_lora.remote()
+        return
+    if verify_bitwise_fp8:
+        run_verify_bitwise_fp8.remote()
         return
     if bench_speedup:
         report = run_bench_speedup.remote(model=model)
@@ -354,6 +385,7 @@ def main(
             group_size=group_size,
             prompts_per_step=prompts_per_step,
             tis_clip=tis_clip,
+            loss_type=loss_type,
             lr=lr,
             seed=seed,
             lora_rank=lora_rank,

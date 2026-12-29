@@ -473,6 +473,308 @@ class _BitwiseMoEExpertsFn(torch.autograd.Function):
         return grad_x, grad_tw, None, grad_w13, grad_w2
 
 
+class _BitwiseVllmRMSNormFn(torch.autograd.Function):
+    """Exact vLLM RMSNorm module forward with analytical backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, vllm_norm: nn.Module, eps: float) -> torch.Tensor:
+        orig_shape = x.shape
+        x2d = x.contiguous().view(-1, orig_shape[-1])
+        with torch.no_grad():
+            out = vllm_norm(x2d.clone())
+        ctx.save_for_backward(x2d, vllm_norm.weight.detach())
+        ctx.eps = eps
+        ctx.orig_shape = orig_shape
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x2d, weight = ctx.saved_tensors
+        eps = ctx.eps
+        go2d = grad_output.contiguous().view(-1, x2d.shape[-1]).float()
+        xf = x2d.float()
+        wf = weight.float()
+        rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normed = xf * rstd
+        gw = go2d * wf
+        mean_dot = (gw * normed).mean(dim=-1, keepdim=True)
+        grad_x = ((gw - normed * mean_dot) * rstd).to(x2d.dtype).view(ctx.orig_shape)
+        return grad_x, None, None
+
+
+class _BitwiseVllmFusedAddRMSNormFn(torch.autograd.Function):
+    """Exact vLLM fused-add RMSNorm module forward with analytical backward."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, residual: torch.Tensor, vllm_norm: nn.Module, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.no_grad():
+            x_out, res_out = vllm_norm(x.contiguous().clone(), residual.contiguous().clone())
+        ctx.save_for_backward(res_out, vllm_norm.weight.detach())
+        ctx.eps = eps
+        return x_out, res_out
+
+    @staticmethod
+    def backward(ctx, grad_x: torch.Tensor, grad_res: torch.Tensor):
+        res_out, weight = ctx.saved_tensors
+        eps = ctx.eps
+        go = grad_x.contiguous().float()
+        rf = res_out.float()
+        wf = weight.float()
+        rstd = torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normed = rf * rstd
+        gw = go * wf
+        mean_dot = (gw * normed).mean(dim=-1, keepdim=True)
+        grad_sum = ((gw - normed * mean_dot) * rstd).to(res_out.dtype) + grad_res
+        return grad_sum, grad_sum, None, None
+
+
+class _BitwiseVllmRoPEFn(torch.autograd.Function):
+    """Exact vLLM RotaryEmbedding module forward with analytical inverse-RoPE backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        positions: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        vllm_rope: nn.Module,
+        head_dim: int,
+        cos_sin_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.no_grad():
+            q_out, k_out = vllm_rope(positions, q.contiguous().clone(), k.contiguous().clone())
+        ctx.save_for_backward(positions, cos_sin_cache)
+        ctx.head_dim = head_dim
+        return q_out, k_out
+
+    @staticmethod
+    def backward(ctx, grad_q: torch.Tensor, grad_k: torch.Tensor):
+        positions, cos_sin_cache = ctx.saved_tensors
+        head_dim = ctx.head_dim
+        half = head_dim // 2
+        cs = cos_sin_cache[positions].float()
+        cos = cs[:, :half].unsqueeze(1)
+        sin = cs[:, half:].unsqueeze(1)
+
+        def _inv_rope(g: torch.Tensor) -> torch.Tensor:
+            orig_shape = g.shape
+            gf = g.contiguous().view(orig_shape[0], -1, head_dim).float()
+            g1, g2 = gf[..., :half], gf[..., half:]
+            out = torch.cat([g1 * cos + g2 * sin, g2 * cos - g1 * sin], dim=-1)
+            return out.to(g.dtype).view(orig_shape)
+
+        return None, _inv_rope(grad_q), _inv_rope(grad_k), None, None, None
+
+
+def _dequant_vllm_fp8_linear(vllm_linear: nn.Module) -> torch.Tensor:
+    """Return [out_dim, in_dim] BF16 dequantized weight matching vLLM Fp8LinearMethod."""
+    w = vllm_linear.weight
+    if w.dtype != torch.float8_e4m3fn:
+        return w.to(torch.bfloat16)
+    w_bf16 = w.to(torch.bfloat16)
+    ws = getattr(vllm_linear, "weight_scale", None)
+    if ws is not None:
+        ws_bf16 = ws.to(torch.bfloat16)
+        if ws_bf16.numel() == 1:
+            w_bf16 = w_bf16 * ws_bf16
+        elif ws_bf16.dim() == 1 and ws_bf16.shape[0] == w_bf16.shape[0]:
+            w_bf16 = w_bf16 * ws_bf16.unsqueeze(1)
+        else:
+            w_bf16 = w_bf16 * ws_bf16
+    return w_bf16.t().contiguous()
+
+
+def _dequant_vllm_fp8_experts(vllm_routed: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ([E, 2*I, H], [E, H, I]) BF16 dequantized expert weights from vLLM FP8 buffers."""
+    w13 = vllm_routed.w13_weight
+    w2 = vllm_routed.w2_weight
+    if w13.dtype == torch.float8_e4m3fn:
+        s13 = vllm_routed.w13_weight_scale.to(torch.bfloat16).view(-1, 1, 1)
+        w13 = w13.to(torch.bfloat16) * s13
+    if w2.dtype == torch.float8_e4m3fn:
+        s2 = vllm_routed.w2_weight_scale.to(torch.bfloat16).view(-1, 1, 1)
+        w2 = w2.to(torch.bfloat16) * s2
+    return w13, w2
+
+
+class _BitwiseFP8QKVFn(torch.autograd.Function):
+    """Bit-exact vLLM FP8 QKV forward with Straight-Through Estimator (STE) LoRA backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        lora_Aq: torch.Tensor | None,
+        lora_Bq: torch.Tensor | None,
+        lora_Ak: torch.Tensor | None,
+        lora_Bk: torch.Tensor | None,
+        lora_Av: torch.Tensor | None,
+        lora_Bv: torch.Tensor | None,
+        vllm_qkv: nn.Module,
+        q_size: int,
+        kv_size: int,
+        lora_scale: float,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            out = vllm_qkv.quant_method.apply(vllm_qkv, x)
+        ctx.save_for_backward(x, lora_Aq, lora_Bq, lora_Ak, lora_Bk, lora_Av, lora_Bv)
+        ctx.vllm_qkv = vllm_qkv
+        ctx.q_size = q_size
+        ctx.kv_size = kv_size
+        ctx.lora_scale = lora_scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, lora_Aq, lora_Bq, lora_Ak, lora_Bk, lora_Av, lora_Bv = ctx.saved_tensors
+        scale = ctx.lora_scale
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            w_bf16 = _dequant_vllm_fp8_linear(ctx.vllm_qkv)
+            grad_x = grad_out.to(w_bf16.dtype) @ w_bf16
+            del w_bf16
+
+        dq, dk, dv = grad_out.split([ctx.q_size, ctx.kv_size, ctx.kv_size], dim=-1)
+
+        def _lora_grads(d_part: torch.Tensor, a: torch.Tensor | None, b: torch.Tensor | None, need_a: bool, need_b: bool):
+            if a is None or b is None:
+                return None, None
+            dp = d_part.to(a.dtype)
+            xd = x.to(a.dtype)
+            grad_a = ((b.t() @ dp.t()) @ xd) * scale if need_a else None
+            grad_b = (dp.t() @ (xd @ a.t())) * scale if need_b else None
+            return grad_a, grad_b
+
+        g_aq, g_bq = _lora_grads(dq, lora_Aq, lora_Bq, ctx.needs_input_grad[1], ctx.needs_input_grad[2])
+        g_ak, g_bk = _lora_grads(dk, lora_Ak, lora_Bk, ctx.needs_input_grad[3], ctx.needs_input_grad[4])
+        g_av, g_bv = _lora_grads(dv, lora_Av, lora_Bv, ctx.needs_input_grad[5], ctx.needs_input_grad[6])
+        return grad_x, g_aq, g_bq, g_ak, g_bk, g_av, g_bv, None, None, None, None
+
+
+class _BitwiseFP8LinearFn(torch.autograd.Function):
+    """Bit-exact vLLM FP8 linear forward with Straight-Through Estimator (STE) LoRA backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        lora_A: torch.Tensor | None,
+        lora_B: torch.Tensor | None,
+        vllm_linear: nn.Module,
+        lora_scale: float,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            out = vllm_linear.quant_method.apply(vllm_linear, x)
+        ctx.save_for_backward(x, lora_A, lora_B)
+        ctx.vllm_linear = vllm_linear
+        ctx.lora_scale = lora_scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, lora_A, lora_B = ctx.saved_tensors
+        scale = ctx.lora_scale
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            w_bf16 = _dequant_vllm_fp8_linear(ctx.vllm_linear)
+            grad_x = grad_out.to(w_bf16.dtype) @ w_bf16
+            del w_bf16
+        grad_a = None
+        grad_b = None
+        if lora_A is not None and lora_B is not None:
+            go = grad_out.to(lora_A.dtype)
+            xd = x.to(lora_A.dtype)
+            if ctx.needs_input_grad[1]:
+                grad_a = ((lora_B.t() @ go.t()) @ xd) * scale
+            if ctx.needs_input_grad[2]:
+                grad_b = (go.t() @ (xd @ lora_A.t())) * scale
+        return grad_x, grad_a, grad_b, None, None
+
+
+class _BitwiseFP8MoEExpertsFn(torch.autograd.Function):
+    """Bit-exact vLLM FP8 MoE experts forward with grouped-GEMM STE backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        exp_A13: torch.Tensor | None,
+        exp_B13: torch.Tensor | None,
+        exp_A2: torch.Tensor | None,
+        exp_B2: torch.Tensor | None,
+        vllm_routed: nn.Module,
+        exp_scale: float,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            out = vllm_routed.quant_method.apply(
+                vllm_routed,
+                hidden_states.contiguous(),
+                topk_weights,
+                topk_ids,
+                None,
+                None,
+            )
+        ctx.save_for_backward(hidden_states, topk_weights, topk_ids, exp_A13, exp_B13, exp_A2, exp_B2)
+        ctx.vllm_routed = vllm_routed
+        ctx.exp_scale = exp_scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        hidden_states, topk_weights, topk_ids, exp_A13, exp_B13, exp_A2, exp_B2 = ctx.saved_tensors
+        need_x = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[1]
+        need_w13 = (exp_A13 is not None) and (ctx.needs_input_grad[3] or ctx.needs_input_grad[4])
+        need_w2 = (exp_A2 is not None) and (ctx.needs_input_grad[5] or ctx.needs_input_grad[6])
+
+        w13_bf16, w2_bf16 = _dequant_vllm_fp8_experts(ctx.vllm_routed)
+        if USE_GROUPED_MM_BACKWARD and hidden_states.is_cuda and hasattr(torch, "_grouped_mm"):
+            grad_x, grad_tw, grad_w13, grad_w2 = moe_experts_backward_grouped(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                w13_bf16,
+                w2_bf16,
+                grad_output,
+                need_x,
+                need_w,
+                need_w13,
+                need_w2,
+            )
+        else:
+            grad_x, grad_tw, grad_w13, grad_w2 = moe_experts_backward_loop(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                w13_bf16,
+                w2_bf16,
+                grad_output,
+                need_x,
+                need_w,
+                need_w13,
+                need_w2,
+            )
+        del w13_bf16, w2_bf16
+
+        g_a13 = g_b13 = g_a2 = g_b2 = None
+        scale = ctx.exp_scale
+        if grad_w13 is not None and exp_A13 is not None and exp_B13 is not None:
+            if ctx.needs_input_grad[3]:
+                g_a13 = torch.bmm(exp_B13.transpose(-1, -2), grad_w13) * scale
+            if ctx.needs_input_grad[4]:
+                g_b13 = torch.bmm(grad_w13, exp_A13.transpose(-1, -2)) * scale
+        if grad_w2 is not None and exp_A2 is not None and exp_B2 is not None:
+            if ctx.needs_input_grad[5]:
+                g_a2 = torch.bmm(exp_B2.transpose(-1, -2), grad_w2) * scale
+            if ctx.needs_input_grad[6]:
+                g_b2 = torch.bmm(grad_w2, exp_A2.transpose(-1, -2)) * scale
+        return grad_x, grad_tw, None, g_a13, g_b13, g_a2, g_b2, None, None
+
+
 class MergedLoRALinear(nn.Module):
     """Frozen base weight + trainable LoRA merged algebraically before F.linear."""
 
@@ -588,6 +890,87 @@ class BitwiseQwen3MoELayer(nn.Module):
             self.expert_lora_B2 = None
 
         self.last_topk_ids: torch.Tensor | None = None
+        self.is_fp8 = False
+        self.__dict__["_vllm_refs"] = None
+
+    @classmethod
+    def from_vllm_layer(
+        cls,
+        vllm_layer: nn.Module,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        eps: float,
+        top_k: int,
+        renormalize: bool,
+        lora_rank: int,
+        lora_alpha: float,
+        router_lora_rank: int = 0,
+    ) -> "BitwiseQwen3MoELayer":
+        """Zero-copy constructor aliasing vLLM's GPU BF16 or FP8 norm and 128-expert buffers."""
+        self = cls.__new__(cls)
+        nn.Module.__init__(self)
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.q_size = num_heads * head_dim
+        self.kv_size = num_kv_heads * head_dim
+        self.eps = eps
+        self.softmax_scale = head_dim**-0.5
+        self.top_k = top_k
+        self.renormalize = renormalize
+
+        routed = vllm_layer.mlp.experts.routed_experts
+        self.is_fp8 = routed.w13_weight.dtype == torch.float8_e4m3fn
+
+        # Zero-copy aliases of frozen norm weights
+        self.register_buffer("input_layernorm_w", vllm_layer.input_layernorm.weight.detach())
+        self.register_buffer("post_attention_layernorm_w", vllm_layer.post_attention_layernorm.weight.detach())
+        self.register_buffer("q_norm_w", vllm_layer.self_attn.q_norm.weight.detach())
+        self.register_buffer("k_norm_w", vllm_layer.self_attn.k_norm.weight.detach())
+
+        # Clone ONLY the small trainable attention + gate base weights (~33 MB/layer = 1.6 GB total)
+        # so live LoRA sync into vllm_layer never mutates base_weight.
+        if self.is_fp8:
+            qkv_w = _dequant_vllm_fp8_linear(vllm_layer.self_attn.qkv_proj)
+            o_w = _dequant_vllm_fp8_linear(vllm_layer.self_attn.o_proj)
+            gate_w = _dequant_vllm_fp8_linear(vllm_layer.mlp.gate)
+            self.__dict__["_vllm_refs"] = {
+                "qkv": vllm_layer.self_attn.qkv_proj,
+                "o": vllm_layer.self_attn.o_proj,
+                "gate": vllm_layer.mlp.gate,
+                "routed": routed,
+                "input_ln": vllm_layer.input_layernorm,
+                "post_attn_ln": vllm_layer.post_attention_layernorm,
+                "q_norm": vllm_layer.self_attn.q_norm,
+                "k_norm": vllm_layer.self_attn.k_norm,
+                "rope": vllm_layer.self_attn.rotary_emb,
+            }
+        else:
+            qkv_w = vllm_layer.self_attn.qkv_proj.weight.detach()
+            o_w = vllm_layer.self_attn.o_proj.weight.detach().contiguous().clone()
+            gate_w = vllm_layer.mlp.gate.weight.detach().contiguous().clone()
+            self.__dict__["_vllm_refs"] = None
+
+        q_w, k_w, v_w = qkv_w.split([self.q_size, self.kv_size, self.kv_size], dim=0)
+        self.q_proj = MergedLoRALinear(q_w.contiguous().clone(), lora_rank, lora_alpha)
+        self.k_proj = MergedLoRALinear(k_w.contiguous().clone(), lora_rank, lora_alpha)
+        self.v_proj = MergedLoRALinear(v_w.contiguous().clone(), lora_rank, lora_alpha)
+        self.o_proj = MergedLoRALinear(o_w, lora_rank, lora_alpha)
+        self.gate = MergedLoRALinear(gate_w, router_lora_rank, lora_alpha)
+
+        # Zero-copy aliases of the frozen 128-expert weights in vLLM HBM (57 GB BF16 or 29 GB FP8)!
+        self.register_buffer("w13", routed.w13_weight.detach())
+        self.register_buffer("w2", routed.w2_weight.detach())
+
+        self.expert_lora_rank = 0
+        self.expert_lora_scale = 0.0
+        self.expert_lora_A13 = None
+        self.expert_lora_B13 = None
+        self.expert_lora_A2 = None
+        self.expert_lora_B2 = None
+        self.last_topk_ids = None
+        return self
 
     def effective_expert_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.expert_lora_A13 is None:
@@ -606,56 +989,114 @@ class BitwiseQwen3MoELayer(nn.Module):
         capture_routing: bool = False,
         seq_lens: tuple[int, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        refs = self.__dict__.get("_vllm_refs")
+        use_vllm_fp8 = self.is_fp8 and refs is not None
         if residual is None:
             residual = hidden_states
-            hidden_states = _BitwiseRMSNormFn.apply(hidden_states, self.input_layernorm_w, self.eps)
+            if use_vllm_fp8:
+                hidden_states = _BitwiseVllmRMSNormFn.apply(hidden_states, refs["input_ln"], self.eps)
+            else:
+                hidden_states = _BitwiseRMSNormFn.apply(hidden_states, self.input_layernorm_w, self.eps)
         else:
-            hidden_states, residual = _BitwiseFusedAddRMSNormFn.apply(
-                hidden_states, residual, self.input_layernorm_w, self.eps
-            )
+            if use_vllm_fp8:
+                hidden_states, residual = _BitwiseVllmFusedAddRMSNormFn.apply(
+                    hidden_states, residual, refs["input_ln"], self.eps
+                )
+            else:
+                hidden_states, residual = _BitwiseFusedAddRMSNormFn.apply(
+                    hidden_states, residual, self.input_layernorm_w, self.eps
+                )
 
-        w_qkv = torch.cat(
-            [
-                self.q_proj.effective_weight(),
-                self.k_proj.effective_weight(),
-                self.v_proj.effective_weight(),
-            ],
-            dim=0,
-        )
-        qkv = F.linear(hidden_states, w_qkv)
+        if use_vllm_fp8:
+            qkv = _BitwiseFP8QKVFn.apply(
+                hidden_states,
+                self.q_proj.lora_A,
+                self.q_proj.lora_B,
+                self.k_proj.lora_A,
+                self.k_proj.lora_B,
+                self.v_proj.lora_A,
+                self.v_proj.lora_B,
+                refs["qkv"],
+                self.q_size,
+                self.kv_size,
+                self.q_proj.scale,
+            )
+        else:
+            w_qkv = torch.cat(
+                [
+                    self.q_proj.effective_weight(),
+                    self.k_proj.effective_weight(),
+                    self.v_proj.effective_weight(),
+                ],
+                dim=0,
+            )
+            qkv = F.linear(hidden_states, w_qkv)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        q = _BitwiseRMSNormFn.apply(
-            q.view(q.shape[0], self.num_heads, self.head_dim), self.q_norm_w, self.eps
-        ).view(q.shape)
-        k = _BitwiseRMSNormFn.apply(
-            k.view(k.shape[0], self.num_kv_heads, self.head_dim), self.k_norm_w, self.eps
-        ).view(k.shape)
-
-        q, k = _BitwiseRoPEFn.apply(positions, q, k, self.head_dim, cos_sin_cache)
+        if use_vllm_fp8:
+            q = _BitwiseVllmRMSNormFn.apply(
+                q.view(q.shape[0], self.num_heads, self.head_dim), refs["q_norm"], self.eps
+            ).view(q.shape)
+            k = _BitwiseVllmRMSNormFn.apply(
+                k.view(k.shape[0], self.num_kv_heads, self.head_dim), refs["k_norm"], self.eps
+            ).view(k.shape)
+            q, k = _BitwiseVllmRoPEFn.apply(positions, q, k, refs["rope"], self.head_dim, cos_sin_cache)
+        else:
+            q = _BitwiseRMSNormFn.apply(
+                q.view(q.shape[0], self.num_heads, self.head_dim), self.q_norm_w, self.eps
+            ).view(q.shape)
+            k = _BitwiseRMSNormFn.apply(
+                k.view(k.shape[0], self.num_kv_heads, self.head_dim), self.k_norm_w, self.eps
+            ).view(k.shape)
+            q, k = _BitwiseRoPEFn.apply(positions, q, k, self.head_dim, cos_sin_cache)
 
         q_h = q.view(q.shape[0], self.num_heads, self.head_dim)
         k_h = k.view(k.shape[0], self.num_kv_heads, self.head_dim)
         v_h = v.view(v.shape[0], self.num_kv_heads, self.head_dim)
         attn_out = _BitwiseFlashAttnFn.apply(q_h, k_h, v_h, self.softmax_scale, seq_lens)
         attn_out = attn_out.reshape(q.shape[0], self.q_size)
-        hidden_states = self.o_proj(attn_out)
-
-        hidden_states, residual = _BitwiseFusedAddRMSNormFn.apply(
-            hidden_states, residual, self.post_attention_layernorm_w, self.eps
-        )
+        if use_vllm_fp8:
+            hidden_states = _BitwiseFP8LinearFn.apply(
+                attn_out, self.o_proj.lora_A, self.o_proj.lora_B, refs["o"], self.o_proj.scale
+            )
+            hidden_states, residual = _BitwiseVllmFusedAddRMSNormFn.apply(
+                hidden_states, residual, refs["post_attn_ln"], self.eps
+            )
+        else:
+            hidden_states = self.o_proj(attn_out)
+            hidden_states, residual = _BitwiseFusedAddRMSNormFn.apply(
+                hidden_states, residual, self.post_attention_layernorm_w, self.eps
+            )
 
         # MoE router + fused_experts matching vLLM Qwen3MoeSparseMoeBlock
-        router_logits = self.gate(hidden_states)
+        if self.is_fp8 and refs is not None:
+            router_logits = _BitwiseFP8LinearFn.apply(
+                hidden_states, self.gate.lora_A, self.gate.lora_B, refs["gate"], self.gate.scale
+            )
+        else:
+            router_logits = self.gate(hidden_states)
         topk_weights, topk_ids = _BitwiseTopKRouterFn.apply(
             hidden_states, router_logits, self.top_k, self.renormalize, forced_topk_ids
         )
         if capture_routing:
             self.last_topk_ids = topk_ids.detach()
-        w13_eff, w2_eff = self.effective_expert_weights()
-        hidden_states = _BitwiseMoEExpertsFn.apply(
-            hidden_states, topk_weights, topk_ids, w13_eff, w2_eff
-        )
+        if self.is_fp8 and refs is not None:
+            hidden_states = _BitwiseFP8MoEExpertsFn.apply(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                self.expert_lora_A13,
+                self.expert_lora_B13,
+                self.expert_lora_A2,
+                self.expert_lora_B2,
+                refs["routed"],
+                self.expert_lora_scale,
+            )
+        else:
+            w13_eff, w2_eff = self.effective_expert_weights()
+            hidden_states = _BitwiseMoEExpertsFn.apply(
+                hidden_states, topk_weights, topk_ids, w13_eff, w2_eff
+            )
         return hidden_states, residual
 
 
@@ -725,6 +1166,59 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
             ]
         )
 
+    @classmethod
+    def from_vllm_model(
+        cls,
+        vllm_model: nn.Module,
+        lora_rank: int = 32,
+        lora_alpha: float = 64.0,
+        router_lora_rank: int = 0,
+        max_position: int = 40960,
+    ) -> "BitwiseQwen3MoEForCausalLM":
+        """Zero-copy constructor directly sharing vLLM's BF16 GPU weights (no HF reload, no CPU offload)."""
+        self = cls.__new__(cls)
+        nn.Module.__init__(self)
+        cfg = vllm_model.config
+        self.eps = float(cfg.rms_norm_eps)
+        num_heads = int(cfg.num_attention_heads)
+        num_kv_heads = int(cfg.num_key_value_heads)
+        head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // num_heads))
+        rope_theta = float(getattr(cfg, "rope_theta", 1000000.0))
+        top_k = int(getattr(cfg, "num_experts_per_tok", 8))
+        renormalize = bool(getattr(cfg, "norm_topk_prob", True))
+
+        emb_w = vllm_model.model.embed_tokens.weight.detach()
+        self.register_buffer("embed_weight", emb_w)
+        self.register_buffer("final_norm_w", vllm_model.model.norm.weight.detach())
+        self.register_buffer("lm_head_weight", vllm_model.lm_head.weight.detach())
+        self.register_buffer(
+            "cos_sin_cache",
+            _build_vllm_cos_sin_cache(max_position, head_dim, rope_theta, emb_w.dtype, emb_w.device),
+        )
+
+        self.grad_checkpointing = False
+        self.expert_lora_rank = 0
+        self.layers = nn.ModuleList(
+            [
+                BitwiseQwen3MoELayer.from_vllm_layer(
+                    layer,
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    eps=self.eps,
+                    top_k=top_k,
+                    renormalize=renormalize,
+                    lora_rank=lora_rank,
+                    lora_alpha=lora_alpha,
+                    router_lora_rank=router_lora_rank,
+                )
+                for layer in vllm_model.model.layers
+            ]
+        )
+        self.is_fp8 = any(l.is_fp8 for l in self.layers)
+        self.__dict__["_vllm_final_norm"] = vllm_model.model.norm if self.is_fp8 else None
+        return self
+
     def gradient_checkpointing_enable(self) -> None:
         self.grad_checkpointing = True
 
@@ -774,9 +1268,15 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
                     seq_lens=seq_lens,
                 )
 
-        hidden_states, _ = _BitwiseFusedAddRMSNormFn.apply(
-            hidden_states, residual, self.final_norm_w, self.eps
-        )
+        vllm_final_norm = self.__dict__.get("_vllm_final_norm")
+        if vllm_final_norm is not None:
+            hidden_states, _ = _BitwiseVllmFusedAddRMSNormFn.apply(
+                hidden_states, residual, vllm_final_norm, self.eps
+            )
+        else:
+            hidden_states, _ = _BitwiseFusedAddRMSNormFn.apply(
+                hidden_states, residual, self.final_norm_w, self.eps
+            )
         return F.linear(hidden_states, self.lm_head_weight)
 
     def forward(

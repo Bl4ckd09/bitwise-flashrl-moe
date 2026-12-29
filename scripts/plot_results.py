@@ -201,14 +201,117 @@ def plot_speedup_and_exp_lora() -> Path:
     return out
 
 
+def plot_zero_copy_and_bitwise_fp8() -> Path:
+    bf16_sleep = json.loads((RESULTS / "grpo_moe_qwen3-30b-a3b_bitwise_s42_exp8_s100_summary.json").read_text())
+    fp8_sleep = json.loads((RESULTS / "grpo_moe_qwen3-30b-a3b_fp8_rr_s42_exp8_s100_summary.json").read_text())
+    bf16_zc = json.loads((RESULTS / "grpo_moe_qwen3-30b-a3b_bitwise_s42_zc10_summary.json").read_text())
+    fp8_zc = json.loads((RESULTS / "grpo_moe_qwen3-30b-a3b_fp8_rr_s42_zc10_exp8_summary.json").read_text())
+    bit_fp8 = json.loads((RESULTS / "grpo_moe_qwen3-30b-a3b_bitwise_fp8_s42_bitwise_fp8_s100_summary.json").read_text())
+
+    ev_1024_exp8 = json.loads((RESULTS / "eval_bf16_math500_exp8_s100_summary.json").read_text())
+    ev_1024_bfp8 = json.loads((RESULTS / "eval_bf16_math500_bitwise_fp8_s100_summary.json").read_text())
+    ev_2048 = json.loads((RESULTS / "eval_bf16_math500_drgrpo_2048_summary.json").read_text())
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.4), dpi=180)
+
+    # Left panel: End-to-end GRPO step time (max_tokens=1024, 1x H200)
+    s_labels = [
+        "BF16 Sleep\n(exp=8)",
+        "FP8 RR Sleep\n(exp=8)",
+        "BF16 Zero-Copy\n(KL=0)",
+        "Bitwise FP8\n(KL=0, 29 GiB)",
+        "FP8 RR Co-Res\n(exp=8)",
+    ]
+    s_vals = [
+        bf16_sleep["total_sec"] / bf16_sleep["steps"],
+        fp8_sleep["total_sec"] / fp8_sleep["steps"],
+        bf16_zc["total_sec"] / bf16_zc["steps"],
+        bit_fp8["total_sec"] / bit_fp8["steps"],
+        fp8_zc["total_sec"] / fp8_zc["steps"],
+    ]
+    s_colors = ["#9E9E9E", "#B0BEC5", "#72B7B2", "#54A24B", "#4C78A8"]
+    x0 = np.arange(len(s_labels))
+    bars0 = axes[0].bar(x0, s_vals, color=s_colors, width=0.58)
+    axes[0].set_xticks(x0)
+    axes[0].set_xticklabels(s_labels, fontsize=8.0)
+    axes[0].set_ylabel("End-to-End GRPO Step Time (s)")
+    axes[0].set_title("Zero-Copy + Bitwise FP8 Step Time (1024 tok, 1x H200)")
+    axes[0].set_ylim(0, 52)
+    axes[0].grid(axis="y", linestyle="--", alpha=0.35)
+    base_bf16 = s_vals[0]
+    tags = [
+        "1.0x",
+        f"{base_bf16 / s_vals[1]:.2f}x",
+        f"{base_bf16 / s_vals[2]:.2f}x",
+        f"{base_bf16 / s_vals[3]:.2f}x",
+        f"{s_vals[1] / s_vals[4]:.2f}x*",
+    ]
+    for b, val, tag in zip(bars0, s_vals, tags):
+        axes[0].text(
+            b.get_x() + b.get_width() / 2,
+            val + 0.9,
+            f"{val:.1f}s\n({tag})",
+            ha="center",
+            va="bottom",
+            fontsize=7.8,
+        )
+
+    # Right panel: Fair BF16 MATH-500 accuracy (1024 vs 2048, n=150, s42)
+    a_labels = [
+        "Base\n1024",
+        "Bitwise FP8\n1024 (100s)",
+        "Bitwise BF16\n1024 (exp8)",
+        "Base\n2048",
+        "FP8 TIS\n2048 (60s)",
+        "FP8 RR\n2048 (60s)",
+        "Bitwise\n2048 (60s)",
+    ]
+    a_vals = [
+        ev_1024_bfp8["base"]["accuracy"] * 100.0,
+        ev_1024_bfp8["by_mode"]["bitwise_fp8"]["accuracy_mean"] * 100.0,
+        ev_1024_exp8["by_mode"]["bitwise"]["accuracy_mean"] * 100.0,
+        ev_2048["base"]["accuracy"] * 100.0,
+        ev_2048["by_mode"]["fp8_tis"]["accuracy_mean"] * 100.0,
+        ev_2048["by_mode"]["fp8_rr"]["accuracy_mean"] * 100.0,
+        ev_2048["by_mode"]["bitwise"]["accuracy_mean"] * 100.0,
+    ]
+    a_colors = ["#9E9E9E", "#54A24B", "#2E7D32", "#757575", "#F58518", "#4C78A8", "#72B7B2"]
+    x1 = np.arange(len(a_labels))
+    bars1 = axes[1].bar(x1, a_vals, color=a_colors, width=0.60)
+    axes[1].axvline(2.5, color="#666666", linestyle=":", linewidth=1.2)
+    axes[1].set_xticks(x1)
+    axes[1].set_xticklabels(a_labels, fontsize=7.5)
+    axes[1].set_ylabel("Fair BF16 MATH-500 Accuracy (%)")
+    axes[1].set_title("Fair BF16 Eval: Bitwise FP8 (1024) & Dr. GRPO (2048)")
+    axes[1].set_ylim(25, 64)
+    axes[1].grid(axis="y", linestyle="--", alpha=0.35)
+    for b, val in zip(bars1, a_vals):
+        axes[1].text(
+            b.get_x() + b.get_width() / 2,
+            val + 0.8,
+            f"{val:.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+        )
+
+    fig.tight_layout()
+    out = CHARTS / "moe_zero_copy_and_bitwise_fp8.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
 def main() -> None:
     CHARTS.mkdir(parents=True, exist_ok=True)
     p1 = plot_routing_flips_by_depth()
     p2 = plot_grpo_3seed_comparison()
     p3 = plot_speedup_and_exp_lora()
+    p4 = plot_zero_copy_and_bitwise_fp8()
     print(f"Saved {p1}")
     print(f"Saved {p2}")
     print(f"Saved {p3}")
+    print(f"Saved {p4}")
 
 
 if __name__ == "__main__":
