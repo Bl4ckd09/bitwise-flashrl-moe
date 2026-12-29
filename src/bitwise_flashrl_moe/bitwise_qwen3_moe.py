@@ -408,6 +408,208 @@ def moe_experts_backward_grouped(
     return grad_x, grad_tw, grad_w13, grad_w2
 
 
+def moe_experts_backward_loop_lora(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    grad_output: torch.Tensor,
+    exp_A13: torch.Tensor | None = None,
+    exp_B13: torch.Tensor | None = None,
+    exp_A2: torch.Tensor | None = None,
+    exp_B2: torch.Tensor | None = None,
+    exp_scale: float = 1.0,
+    need_x: bool = True,
+    need_w: bool = True,
+    need_a13: bool = False,
+    need_b13: bool = False,
+    need_a2: bool = False,
+    need_b2: bool = False,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Reference per-expert direct low-rank LoRA backward (no dense dW allocation)."""
+    grad_x = torch.zeros_like(hidden_states) if need_x else None
+    grad_tw = torch.zeros_like(topk_weights) if need_w else None
+    g_a13 = torch.zeros_like(exp_A13) if (need_a13 and exp_A13 is not None) else None
+    g_b13 = torch.zeros_like(exp_B13) if (need_b13 and exp_B13 is not None) else None
+    g_a2 = torch.zeros_like(exp_A2) if (need_a2 and exp_A2 is not None) else None
+    g_b2 = torch.zeros_like(exp_B2) if (need_b2 and exp_B2 is not None) else None
+    if not (need_x or need_w or need_a13 or need_b13 or need_a2 or need_b2):
+        return None, None, None, None, None, None
+
+    unique_experts = torch.unique(topk_ids).tolist()
+    for e in unique_experts:
+        tok_idx, slot_idx = torch.where(topk_ids == e)
+        if tok_idx.numel() == 0:
+            continue
+        x_e = hidden_states[tok_idx]
+        go_e = grad_output[tok_idx]
+        w_e = topk_weights[tok_idx, slot_idx].to(x_e.dtype).unsqueeze(-1)
+
+        gu = F.linear(x_e, w13[e])
+        g, u = gu.chunk(2, dim=-1)
+        gf = g.float()
+        sig = torch.sigmoid(gf)
+        silu_g = (gf * sig).to(x_e.dtype)
+        act = silu_g * u
+
+        if need_w:
+            y_e = F.linear(act, w2[e])
+            grad_tw[tok_idx, slot_idx] = (go_e.float() * y_e.float()).sum(dim=-1).to(
+                topk_weights.dtype
+            )
+
+        if need_x or need_a13 or need_b13 or need_a2 or need_b2:
+            d_y = go_e * w_e
+            if g_a2 is not None and exp_B2 is not None:
+                dy_b2 = d_y.to(exp_B2.dtype) @ exp_B2[e]
+                g_a2[e] = (dy_b2.t() @ act.to(exp_B2.dtype)) * exp_scale
+            if g_b2 is not None and exp_A2 is not None:
+                act_a2 = act.to(exp_A2.dtype) @ exp_A2[e].t()
+                g_b2[e] = (d_y.to(exp_A2.dtype).t() @ act_a2) * exp_scale
+            if need_x or need_a13 or need_b13:
+                d_act = d_y @ w2[e]
+                d_act_f = d_act.float()
+                d_u = (d_act_f * silu_g.float()).to(x_e.dtype)
+                d_silu = sig * (1.0 + gf * (1.0 - sig))
+                d_g = (d_act_f * u.float() * d_silu).to(x_e.dtype)
+                d_gu = torch.cat([d_g, d_u], dim=-1)
+                if g_a13 is not None and exp_B13 is not None:
+                    dgu_b13 = d_gu.to(exp_B13.dtype) @ exp_B13[e]
+                    g_a13[e] = (dgu_b13.t() @ x_e.to(exp_B13.dtype)) * exp_scale
+                if g_b13 is not None and exp_A13 is not None:
+                    x_a13 = x_e.to(exp_A13.dtype) @ exp_A13[e].t()
+                    g_b13[e] = (d_gu.to(exp_A13.dtype).t() @ x_a13) * exp_scale
+                if need_x:
+                    d_x = d_gu @ w13[e]
+                    grad_x.index_add_(0, tok_idx, d_x)
+
+    return grad_x, grad_tw, g_a13, g_b13, g_a2, g_b2
+
+
+def _grouped_lora_da_db(
+    d_y: torch.Tensor,
+    x: torch.Tensor,
+    A: torch.Tensor | None,
+    B: torch.Tensor | None,
+    offs: torch.Tensor,
+    scale: float,
+    need_a: bool,
+    need_b: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Compute expert LoRA dA = (dY B)^T X and dB = dY^T (X A^T) via grouped GEMMs without dense dW."""
+    g_a = None
+    g_b = None
+    if need_a and B is not None:
+        r = int(B.shape[2])
+        r_pad = ((r + 7) // 8) * 8
+        B_use = B if r_pad == r else F.pad(B, (0, r_pad - r))
+        dy_b = torch._grouped_mm(d_y.to(B_use.dtype), B_use, offs=offs)
+        g_a_full = torch._grouped_mm(dy_b.t(), x.to(B_use.dtype), offs=offs) * scale
+        g_a = g_a_full if r_pad == r else g_a_full[:, :r, :].contiguous()
+    if need_b and A is not None:
+        r = int(A.shape[1])
+        r_pad = ((r + 7) // 8) * 8
+        A_use = A if r_pad == r else F.pad(A, (0, 0, 0, r_pad - r))
+        x_a = torch._grouped_mm(x.to(A_use.dtype), A_use.transpose(-1, -2), offs=offs)
+        g_b_full = torch._grouped_mm(d_y.to(A_use.dtype).t(), x_a, offs=offs) * scale
+        g_b = g_b_full if r_pad == r else g_b_full[:, :, :r].contiguous()
+    return g_a, g_b
+
+
+def moe_experts_backward_grouped_lora(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    grad_output: torch.Tensor,
+    exp_A13: torch.Tensor | None = None,
+    exp_B13: torch.Tensor | None = None,
+    exp_A2: torch.Tensor | None = None,
+    exp_B2: torch.Tensor | None = None,
+    exp_scale: float = 1.0,
+    need_x: bool = True,
+    need_w: bool = True,
+    need_a13: bool = False,
+    need_b13: bool = False,
+    need_a2: bool = False,
+    need_b2: bool = False,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Zero-loop Hopper grouped-GEMM backward computing direct low-rank expert LoRA dA/dB (no dense dW)."""
+    if not (need_x or need_w or need_a13 or need_b13 or need_a2 or need_b2):
+        return None, None, None, None, None, None
+
+    num_experts = w13.shape[0]
+    _t, top_k = topk_ids.shape
+    flat_ids = topk_ids.reshape(-1).to(torch.int64)
+    order = torch.argsort(flat_ids, stable=True)
+    sorted_ids = flat_ids[order]
+    tok_idx = order // top_k
+    slot_idx = order % top_k
+
+    counts = torch.bincount(sorted_ids, minlength=num_experts).to(torch.int32)
+    offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+
+    x_sorted = hidden_states[tok_idx].contiguous()
+    go_sorted = grad_output[tok_idx].contiguous()
+    w_sorted = topk_weights[tok_idx, slot_idx].to(x_sorted.dtype).unsqueeze(-1)
+
+    gu = torch._grouped_mm(x_sorted, w13.transpose(-1, -2), offs=offs)
+    g, u = gu.chunk(2, dim=-1)
+    gf = g.float()
+    sig = torch.sigmoid(gf)
+    silu_g = (gf * sig).to(x_sorted.dtype)
+    act = (silu_g * u).contiguous()
+
+    grad_tw = None
+    if need_w:
+        y_sorted = torch._grouped_mm(act, w2.transpose(-1, -2), offs=offs)
+        grad_tw_sorted = (go_sorted.float() * y_sorted.float()).sum(dim=-1).to(topk_weights.dtype)
+        grad_tw = torch.empty_like(topk_weights)
+        grad_tw.view(-1).index_copy_(0, order, grad_tw_sorted)
+
+    grad_x = None
+    g_a13 = g_b13 = g_a2 = g_b2 = None
+    if need_x or need_a13 or need_b13 or need_a2 or need_b2:
+        d_y = (go_sorted * w_sorted).contiguous()
+        if need_a2 or need_b2:
+            g_a2, g_b2 = _grouped_lora_da_db(
+                d_y, act, exp_A2, exp_B2, offs, exp_scale, need_a2, need_b2
+            )
+        if need_x or need_a13 or need_b13:
+            d_act = torch._grouped_mm(d_y, w2, offs=offs)
+            d_act_f = d_act.float()
+            d_u = (d_act_f * silu_g.float()).to(x_sorted.dtype)
+            d_silu = sig * (1.0 + gf * (1.0 - sig))
+            d_g = (d_act_f * u.float() * d_silu).to(x_sorted.dtype)
+            d_gu = torch.cat([d_g, d_u], dim=-1).contiguous()
+            if need_a13 or need_b13:
+                g_a13, g_b13 = _grouped_lora_da_db(
+                    d_gu, x_sorted, exp_A13, exp_B13, offs, exp_scale, need_a13, need_b13
+                )
+            if need_x:
+                d_x = torch._grouped_mm(d_gu, w13, offs=offs)
+                grad_x = torch.zeros_like(hidden_states)
+                grad_x.index_add_(0, tok_idx, d_x)
+
+    return grad_x, grad_tw, g_a13, g_b13, g_a2, g_b2
+
+
 class _BitwiseMoEExpertsFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -728,50 +930,53 @@ class _BitwiseFP8MoEExpertsFn(torch.autograd.Function):
         hidden_states, topk_weights, topk_ids, exp_A13, exp_B13, exp_A2, exp_B2 = ctx.saved_tensors
         need_x = ctx.needs_input_grad[0]
         need_w = ctx.needs_input_grad[1]
-        need_w13 = (exp_A13 is not None) and (ctx.needs_input_grad[3] or ctx.needs_input_grad[4])
-        need_w2 = (exp_A2 is not None) and (ctx.needs_input_grad[5] or ctx.needs_input_grad[6])
+        need_a13 = (exp_A13 is not None) and ctx.needs_input_grad[3]
+        need_b13 = (exp_B13 is not None) and ctx.needs_input_grad[4]
+        need_a2 = (exp_A2 is not None) and ctx.needs_input_grad[5]
+        need_b2 = (exp_B2 is not None) and ctx.needs_input_grad[6]
 
         w13_bf16, w2_bf16 = _dequant_vllm_fp8_experts(ctx.vllm_routed)
         if USE_GROUPED_MM_BACKWARD and hidden_states.is_cuda and hasattr(torch, "_grouped_mm"):
-            grad_x, grad_tw, grad_w13, grad_w2 = moe_experts_backward_grouped(
+            grad_x, grad_tw, g_a13, g_b13, g_a2, g_b2 = moe_experts_backward_grouped_lora(
                 hidden_states,
                 topk_weights,
                 topk_ids,
                 w13_bf16,
                 w2_bf16,
                 grad_output,
-                need_x,
-                need_w,
-                need_w13,
-                need_w2,
+                exp_A13=exp_A13,
+                exp_B13=exp_B13,
+                exp_A2=exp_A2,
+                exp_B2=exp_B2,
+                exp_scale=ctx.exp_scale,
+                need_x=need_x,
+                need_w=need_w,
+                need_a13=need_a13,
+                need_b13=need_b13,
+                need_a2=need_a2,
+                need_b2=need_b2,
             )
         else:
-            grad_x, grad_tw, grad_w13, grad_w2 = moe_experts_backward_loop(
+            grad_x, grad_tw, g_a13, g_b13, g_a2, g_b2 = moe_experts_backward_loop_lora(
                 hidden_states,
                 topk_weights,
                 topk_ids,
                 w13_bf16,
                 w2_bf16,
                 grad_output,
-                need_x,
-                need_w,
-                need_w13,
-                need_w2,
+                exp_A13=exp_A13,
+                exp_B13=exp_B13,
+                exp_A2=exp_A2,
+                exp_B2=exp_B2,
+                exp_scale=ctx.exp_scale,
+                need_x=need_x,
+                need_w=need_w,
+                need_a13=need_a13,
+                need_b13=need_b13,
+                need_a2=need_a2,
+                need_b2=need_b2,
             )
         del w13_bf16, w2_bf16
-
-        g_a13 = g_b13 = g_a2 = g_b2 = None
-        scale = ctx.exp_scale
-        if grad_w13 is not None and exp_A13 is not None and exp_B13 is not None:
-            if ctx.needs_input_grad[3]:
-                g_a13 = torch.bmm(exp_B13.transpose(-1, -2), grad_w13) * scale
-            if ctx.needs_input_grad[4]:
-                g_b13 = torch.bmm(grad_w13, exp_A13.transpose(-1, -2)) * scale
-        if grad_w2 is not None and exp_A2 is not None and exp_B2 is not None:
-            if ctx.needs_input_grad[5]:
-                g_a2 = torch.bmm(exp_B2.transpose(-1, -2), grad_w2) * scale
-            if ctx.needs_input_grad[6]:
-                g_b2 = torch.bmm(grad_w2, exp_A2.transpose(-1, -2)) * scale
         return grad_x, grad_tw, None, g_a13, g_b13, g_a2, g_b2, None, None
 
 
@@ -906,6 +1111,8 @@ class BitwiseQwen3MoELayer(nn.Module):
         lora_rank: int,
         lora_alpha: float,
         router_lora_rank: int = 0,
+        expert_lora_rank: int = 0,
+        expert_lora_alpha: float | None = None,
     ) -> "BitwiseQwen3MoELayer":
         """Zero-copy constructor aliasing vLLM's GPU BF16 or FP8 norm and 128-expert buffers."""
         self = cls.__new__(cls)
@@ -963,12 +1170,42 @@ class BitwiseQwen3MoELayer(nn.Module):
         self.register_buffer("w13", routed.w13_weight.detach())
         self.register_buffer("w2", routed.w2_weight.detach())
 
-        self.expert_lora_rank = 0
-        self.expert_lora_scale = 0.0
-        self.expert_lora_A13 = None
-        self.expert_lora_B13 = None
-        self.expert_lora_A2 = None
-        self.expert_lora_B2 = None
+        self.expert_lora_rank = int(expert_lora_rank)
+        exp_alpha = float(expert_lora_alpha) if expert_lora_alpha is not None else float(2 * max(expert_lora_rank, 1))
+        self.expert_lora_scale = exp_alpha / float(expert_lora_rank) if expert_lora_rank > 0 else 0.0
+        self.__dict__["_base_fp8_experts_cpu"] = None
+        if self.expert_lora_rank > 0:
+            if not self.is_fp8:
+                raise ValueError("from_vllm_layer with expert_lora_rank > 0 requires FP8 vLLM experts.")
+            num_e, two_i, h_dim = routed.w13_weight.shape
+            i_dim = routed.w2_weight.shape[2]
+            dev = routed.w13_weight.device
+            self.expert_lora_A13 = nn.Parameter(
+                torch.empty((num_e, self.expert_lora_rank, h_dim), dtype=torch.bfloat16, device=dev)
+            )
+            self.expert_lora_B13 = nn.Parameter(
+                torch.zeros((num_e, two_i, self.expert_lora_rank), dtype=torch.bfloat16, device=dev)
+            )
+            self.expert_lora_A2 = nn.Parameter(
+                torch.empty((num_e, self.expert_lora_rank, i_dim), dtype=torch.bfloat16, device=dev)
+            )
+            self.expert_lora_B2 = nn.Parameter(
+                torch.zeros((num_e, h_dim, self.expert_lora_rank), dtype=torch.bfloat16, device=dev)
+            )
+            nn.init.kaiming_uniform_(self.expert_lora_A13, a=math.sqrt(5))
+            nn.init.kaiming_uniform_(self.expert_lora_A2, a=math.sqrt(5))
+            # Keep immutable base FP8 expert weights in CPU RAM (0 extra GPU VRAM) for live re-quant sync.
+            self.__dict__["_base_fp8_experts_cpu"] = {
+                "w13": routed.w13_weight.detach().to("cpu", copy=True).contiguous(),
+                "w13_scale": routed.w13_weight_scale.detach().to("cpu", copy=True).contiguous(),
+                "w2": routed.w2_weight.detach().to("cpu", copy=True).contiguous(),
+                "w2_scale": routed.w2_weight_scale.detach().to("cpu", copy=True).contiguous(),
+            }
+        else:
+            self.expert_lora_A13 = None
+            self.expert_lora_B13 = None
+            self.expert_lora_A2 = None
+            self.expert_lora_B2 = None
         self.last_topk_ids = None
         return self
 
@@ -1173,6 +1410,8 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
         lora_rank: int = 32,
         lora_alpha: float = 64.0,
         router_lora_rank: int = 0,
+        expert_lora_rank: int = 0,
+        expert_lora_alpha: float | None = None,
         max_position: int = 40960,
     ) -> "BitwiseQwen3MoEForCausalLM":
         """Zero-copy constructor directly sharing vLLM's BF16 GPU weights (no HF reload, no CPU offload)."""
@@ -1197,7 +1436,7 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
         )
 
         self.grad_checkpointing = False
-        self.expert_lora_rank = 0
+        self.expert_lora_rank = int(expert_lora_rank)
         self.layers = nn.ModuleList(
             [
                 BitwiseQwen3MoELayer.from_vllm_layer(
@@ -1211,6 +1450,8 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
                     lora_rank=lora_rank,
                     lora_alpha=lora_alpha,
                     router_lora_rank=router_lora_rank,
+                    expert_lora_rank=expert_lora_rank,
+                    expert_lora_alpha=expert_lora_alpha,
                 )
                 for layer in vllm_model.model.layers
             ]

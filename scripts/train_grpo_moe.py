@@ -211,13 +211,29 @@ def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trai
                     routed = vllm_model.model.layers[i].mlp.experts.routed_experts
                     dev = routed.w13_weight.device
                     scale_l = t_layer.expert_lora_scale
-                    w13_base = t_layer.w13.to(dev, non_blocking=True)
+                    base_cpu = t_layer.__dict__.get("_base_fp8_experts_cpu")
+                    if base_cpu is not None:
+                        w13_q = base_cpu["w13"].to(dev, non_blocking=True)
+                        w13_s = base_cpu["w13_scale"].to(dev, non_blocking=True)
+                        if w13_s.ndim == 1:
+                            w13_s = w13_s.view(-1, 1, 1)
+                        w13_base = w13_q.to(torch.bfloat16) * w13_s.to(torch.bfloat16)
+                        del w13_q, w13_s
+                        w2_q = base_cpu["w2"].to(dev, non_blocking=True)
+                        w2_s = base_cpu["w2_scale"].to(dev, non_blocking=True)
+                        if w2_s.ndim == 1:
+                            w2_s = w2_s.view(-1, 1, 1)
+                        w2_base = w2_q.to(torch.bfloat16) * w2_s.to(torch.bfloat16)
+                        del w2_q, w2_s
+                    else:
+                        w13_base = t_layer.w13.to(dev, non_blocking=True)
+                        w2_base = t_layer.w2.to(dev, non_blocking=True)
+
                     a13 = t_layer.expert_lora_A13.to(dev, non_blocking=True)
                     b13 = t_layer.expert_lora_B13.to(dev, non_blocking=True)
                     w13_eff = w13_base + torch.bmm(b13, a13) * scale_l
                     del w13_base, a13, b13
 
-                    w2_base = t_layer.w2.to(dev, non_blocking=True)
                     a2 = t_layer.expert_lora_A2.to(dev, non_blocking=True)
                     b2 = t_layer.expert_lora_B2.to(dev, non_blocking=True)
                     w2_eff = w2_base + torch.bmm(b2, a2) * scale_l
@@ -310,7 +326,10 @@ def main() -> None:
     torch.manual_seed(args.seed)
     data = load_math_dataset(args.prompts, args.seed, split="train")
 
-    use_zero_copy = bool(args.zero_copy and args.mode in ("bitwise", "bitwise_fp8") and args.expert_lora_rank == 0)
+    use_zero_copy = bool(
+        args.zero_copy
+        and (args.mode == "bitwise_fp8" or (args.mode == "bitwise" and args.expert_lora_rank == 0))
+    )
     use_coresident_fp8 = bool(args.zero_copy and is_fp8 and not use_zero_copy)
     use_sleep_offload = not (use_zero_copy or use_coresident_fp8)
 
@@ -363,6 +382,7 @@ def main() -> None:
                 lora_rank=args.lora_rank,
                 lora_alpha=float(args.lora_alpha),
                 router_lora_rank=args.router_lora_rank,
+                expert_lora_rank=args.expert_lora_rank,
             )
 
         llm.apply_model(_build_zero_copy)

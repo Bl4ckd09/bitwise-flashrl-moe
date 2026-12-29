@@ -197,3 +197,95 @@ def test_fp8_ste_forward_bit_exact_and_lora_gradients():
     assert tw.grad is not None and tw.grad.abs().sum() > 0
     assert eb13.grad is not None and eb13.grad.abs().sum() > 0
     assert eb2.grad is not None and eb2.grad.abs().sum() > 0
+
+
+def test_direct_low_rank_lora_matches_dense_dw():
+    from bitwise_flashrl_moe.bitwise_qwen3_moe import (
+        moe_experts_backward_loop,
+        moe_experts_backward_loop_lora,
+    )
+
+    torch.manual_seed(7)
+    t_len, hidden, experts, inter, top_k, rank = 12, 16, 4, 8, 2, 4
+    scale = 2.0
+    x = torch.randn(t_len, hidden, dtype=torch.float32)
+    tw = torch.softmax(torch.randn(t_len, top_k, dtype=torch.float32), dim=-1)
+    tids = torch.randint(0, experts, (t_len, top_k), dtype=torch.int32)
+    w13 = torch.randn(experts, 2 * inter, hidden, dtype=torch.float32)
+    w2 = torch.randn(experts, hidden, inter, dtype=torch.float32)
+    go = torch.randn(t_len, hidden, dtype=torch.float32)
+
+    a13 = torch.randn(experts, rank, hidden, dtype=torch.float32)
+    b13 = torch.randn(experts, 2 * inter, rank, dtype=torch.float32)
+    a2 = torch.randn(experts, rank, inter, dtype=torch.float32)
+    b2 = torch.randn(experts, hidden, rank, dtype=torch.float32)
+
+    gx_ref, gtw_ref, gw13_ref, gw2_ref = moe_experts_backward_loop(
+        x, tw, tids, w13, w2, go, need_x=True, need_w=True, need_w13=True, need_w2=True
+    )
+    ga13_ref = torch.bmm(b13.transpose(-1, -2), gw13_ref) * scale
+    gb13_ref = torch.bmm(gw13_ref, a13.transpose(-1, -2)) * scale
+    ga2_ref = torch.bmm(b2.transpose(-1, -2), gw2_ref) * scale
+    gb2_ref = torch.bmm(gw2_ref, a2.transpose(-1, -2)) * scale
+
+    gx, gtw, ga13, gb13, ga2, gb2 = moe_experts_backward_loop_lora(
+        x,
+        tw,
+        tids,
+        w13,
+        w2,
+        go,
+        exp_A13=a13,
+        exp_B13=b13,
+        exp_A2=a2,
+        exp_B2=b2,
+        exp_scale=scale,
+        need_x=True,
+        need_w=True,
+        need_a13=True,
+        need_b13=True,
+        need_a2=True,
+        need_b2=True,
+    )
+    assert torch.allclose(gx, gx_ref, atol=1e-5)
+    assert torch.allclose(gtw, gtw_ref, atol=1e-5)
+    assert torch.allclose(ga13, ga13_ref, atol=1e-4)
+    assert torch.allclose(gb13, gb13_ref, atol=1e-4)
+    assert torch.allclose(ga2, ga2_ref, atol=1e-4)
+    assert torch.allclose(gb2, gb2_ref, atol=1e-4)
+
+
+def test_from_vllm_model_fp8_expert_lora_zero_copy():
+    vllm_model = _make_mock_vllm_model(num_layers=1, hidden=16, heads=2, kv_heads=1, experts=4, inter=8)
+    layer = vllm_model.model.layers[0]
+    for lin in (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate):
+        q, s = _quant_fp8_linear(lin.weight.detach())
+        lin.weight = nn.Parameter(q, requires_grad=False)
+        lin.weight_scale = nn.Parameter(s, requires_grad=False)
+        lin.quant_method = _MockFp8LinearMethod()
+    routed = layer.mlp.experts.routed_experts
+    w13_q, w13_s = _quant_fp8_experts(routed.w13_weight.detach())
+    w2_q, w2_s = _quant_fp8_experts(routed.w2_weight.detach())
+    routed.w13_weight = nn.Parameter(w13_q, requires_grad=False)
+    routed.w13_weight_scale = nn.Parameter(w13_s, requires_grad=False)
+    routed.w2_weight = nn.Parameter(w2_q, requires_grad=False)
+    routed.w2_weight_scale = nn.Parameter(w2_s, requires_grad=False)
+    routed.quant_method = _MockFp8MoEMethod()
+    layer.self_attn.rotary_emb = nn.Module()
+
+    trainer = BitwiseQwen3MoEForCausalLM.from_vllm_model(
+        vllm_model, lora_rank=4, lora_alpha=8.0, router_lora_rank=2, expert_lora_rank=4, max_position=64
+    )
+    t_layer = trainer.layers[0]
+    assert t_layer.is_fp8 is True
+    assert t_layer.expert_lora_rank == 4
+    assert t_layer.w13.data_ptr() == routed.w13_weight.data_ptr()
+    assert t_layer.w2.data_ptr() == routed.w2_weight.data_ptr()
+    assert t_layer.expert_lora_A13.shape == (4, 4, 16)
+    assert t_layer.expert_lora_B13.shape == (4, 16, 4)
+    assert t_layer.expert_lora_A2.shape == (4, 4, 8)
+    assert t_layer.expert_lora_B2.shape == (4, 16, 4)
+    base_cpu = t_layer.__dict__["_base_fp8_experts_cpu"]
+    assert base_cpu is not None
+    assert base_cpu["w13"].device.type == "cpu"
+    assert base_cpu["w13"].data_ptr() != routed.w13_weight.data_ptr()

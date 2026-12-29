@@ -40,6 +40,10 @@ image = (
     .add_local_file(ROOT / "scripts/verify_expert_lora.py", "/app/scripts/verify_expert_lora.py")
     .add_local_file(ROOT / "scripts/verify_bitwise_fp8_moe.py", "/app/scripts/verify_bitwise_fp8_moe.py")
     .add_local_file(ROOT / "scripts/profile_bitwise_fp8_step.py", "/app/scripts/profile_bitwise_fp8_step.py")
+    .add_local_file(
+        ROOT / "scripts/verify_direct_fp8_expert_lora.py",
+        "/app/scripts/verify_direct_fp8_expert_lora.py",
+    )
     .add_local_file(ROOT / "prompts_math.json", "/app/prompts_math.json")
 )
 
@@ -355,6 +359,21 @@ def run_profile_fp8_step() -> dict:
     return json.loads(Path("/data/results/profile_bitwise_fp8_step.json").read_text())
 
 
+@app.function(
+    image=image,
+    gpu="H200",
+    volumes={"/data": DATA_VOL},
+    timeout=900,
+    retries=0,
+)
+def run_verify_direct_fp8_lora() -> dict:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(["python", "/app/scripts/verify_direct_fp8_expert_lora.py"], check=True, env=env)
+    DATA_VOL.commit()
+    return json.loads(Path("/data/results/verify_direct_fp8_expert_lora.json").read_text())
+
+
 @app.local_entrypoint()
 def main(
     model: str = "Qwen/Qwen3-30B-A3B",
@@ -389,6 +408,7 @@ def main(
     verify_expert_lora: bool = False,
     verify_bitwise_fp8: bool = False,
     profile_fp8_step: bool = False,
+    verify_direct_fp8_lora: bool = False,
     out_tag: str = "",
 ) -> None:
     if inspect_sources:
@@ -403,6 +423,13 @@ def main(
     if profile_fp8_step:
         report = run_profile_fp8_step.remote()
         local_out = ROOT / "results" / "profile_bitwise_fp8_step.json"
+        local_out.parent.mkdir(parents=True, exist_ok=True)
+        local_out.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Saved report to {local_out}")
+        return
+    if verify_direct_fp8_lora:
+        report = run_verify_direct_fp8_lora.remote()
+        local_out = ROOT / "results" / "verify_direct_fp8_expert_lora.json"
         local_out.parent.mkdir(parents=True, exist_ok=True)
         local_out.write_text(json.dumps(report, indent=2) + "\n")
         print(f"Saved report to {local_out}")
