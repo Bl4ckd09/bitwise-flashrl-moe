@@ -170,6 +170,9 @@ def run_grpo_moe(
     loss_type: str = "grpo",
     ppo_epochs: int = 1,
     gspo_clip_eps: float = 0.1,
+    adaptive_ppo_epochs: bool = False,
+    max_clip_frac: float = 0.25,
+    target_kl: float = 0.02,
     lr: float = 2e-5,
     seed: int = 42,
     lora_rank: int = 32,
@@ -209,6 +212,10 @@ def run_grpo_moe(
         str(ppo_epochs),
         "--gspo-clip-eps",
         str(gspo_clip_eps),
+        "--max-clip-frac",
+        str(max_clip_frac),
+        "--target-kl",
+        str(target_kl),
         "--lr",
         str(lr),
         "--seed",
@@ -232,6 +239,8 @@ def run_grpo_moe(
     ]
     if dapo_dynamic_sampling:
         cmd.append("--dapo-dynamic-sampling")
+    if adaptive_ppo_epochs:
+        cmd.append("--adaptive-ppo-epochs")
     if prompts_file:
         cmd.extend(["--prompts", prompts_file])
 
@@ -391,6 +400,9 @@ def main(
     loss_type: str = "grpo",
     ppo_epochs: int = 1,
     gspo_clip_eps: float = 0.1,
+    adaptive_ppo_epochs: bool = False,
+    max_clip_frac: float = 0.25,
+    target_kl: float = 0.02,
     lr: float = 2e-5,
     seed: int = 42,
     lora_rank: int = 32,
@@ -467,6 +479,9 @@ def main(
             loss_type=loss_type,
             ppo_epochs=ppo_epochs,
             gspo_clip_eps=gspo_clip_eps,
+            adaptive_ppo_epochs=adaptive_ppo_epochs,
+            max_clip_frac=max_clip_frac,
+            target_kl=target_kl,
             lr=lr,
             seed=seed,
             lora_rank=lora_rank,

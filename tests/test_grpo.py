@@ -181,3 +181,58 @@ def test_chunked_lm_head_logprobs_matches_full_and_grads():
     ref_lps.sum().backward()
     chk_lps.sum().backward()
     assert torch.allclose(h_chk.grad, h_ref.grad, atol=1e-5, rtol=0.0)
+
+
+def test_should_stop_ppo_epochs_triggers():
+    from bitwise_flashrl_moe.grpo import should_stop_ppo_epochs
+
+    assert should_stop_ppo_epochs(0.10, 0.005, max_clip_frac=0.25, target_kl=0.02) == (False, None)
+    assert should_stop_ppo_epochs(0.25, 0.005, max_clip_frac=0.25, target_kl=0.02) == (True, "clip_frac")
+    assert should_stop_ppo_epochs(0.0, 0.021, max_clip_frac=0.25, target_kl=0.02) == (True, "target_kl")
+    assert should_stop_ppo_epochs(0.50, 0.10, max_clip_frac=0.0, target_kl=0.0) == (False, None)
+
+
+def test_should_stop_ppo_epochs_before_optimizer_step():
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from bitwise_flashrl_moe.grpo import should_stop_ppo_epochs
+
+    # Run the real mini-epoch loop from the trainer script without loading a GPU model.
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "scripts/train_grpo_moe.py").read_text())
+    loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For) and getattr(n.target, "id", "") == "ppo_ep")
+    code = compile(ast.Module(body=[loop], type_ignores=[]), "train_grpo_moe.py", "exec")
+
+    def run(clip_fracs, adaptive=True):
+        w = torch.zeros(1, requires_grad=True)
+        syncs, clips = [], iter(clip_fracs)
+
+        def backward(items, requires_grad, log_metrics):
+            (w + 1.0).sum().backward()
+            ns["n_active"] += 1
+            ns["clip_frac_accum"] += next(clips)
+
+        ns = dict(
+            torch=torch, should_stop_ppo_epochs=should_stop_ppo_epochs, llm=None,
+            args=SimpleNamespace(ppo_epochs=len(clip_fracs), adaptive_ppo_epochs=adaptive,
+                                 max_clip_frac=0.25, target_kl=0.02, pack_batch=True, mode="bitwise_fp8"),
+            optimizer=torch.optim.SGD([w], lr=1.0),
+            trainer=SimpleNamespace(parameters=lambda: [w], iter_vllm_merged_weights=lambda: [("w", w)]),
+            sync_lora_to_vllm=lambda *a, **k: syncs.append(1),
+            active_items=[({}, 1.0)], inactive_items=[],
+            _chunk_by_tokens=lambda items: [items] if items else [],
+            _process_packed_group=backward,
+            n_active=0, clip_frac_accum=0.0, abs_log_ratio_accum=0.0,
+            ppo_epochs_run=0, ppo_stop_reason=None, epoch_clip_fracs=[], epoch_abs_log_ratios=[],
+        )
+        exec(code, ns)
+        steps = round(-w.item())
+        assert ns["ppo_epochs_run"] == steps
+        return steps, len(syncs), ns["ppo_stop_reason"], ns["epoch_clip_fracs"], w.grad is None
+
+    # Epoch 0 steps even over threshold; epoch 1 is recorded but discarded before stepping.
+    assert run([0.5, 0.5, 0.0]) == (1, 1, "clip_frac", [0.5, 0.5], True)
+    # The final epoch is also checked before stepping.
+    assert run([0.0, 0.0, 0.5]) == (2, 2, "clip_frac", [0.0, 0.0, 0.5], True)
+    assert run([0.0, 0.0, 0.0])[:3] == (3, 2, None)
+    assert run([0.5, 0.5, 0.5], adaptive=False)[:3] == (3, 2, None)
