@@ -62,10 +62,13 @@ def compute_group_advantages(
     rewards: Sequence[float],
     group_size: int,
     eps: float = 1e-8,
+    normalize_std: bool = True,
 ) -> list[float]:
-    """GRPO group-relative z-score advantages.
+    """GRPO / Dr. GRPO group-relative advantages.
 
     Groups with zero reward variance get 0.0 advantage (no noisy gradient).
+    When normalize_std=False (Dr. GRPO), uses mean-centered rewards (r - mean)
+    without dividing by std to remove difficulty weighting bias.
     """
     if group_size <= 0:
         raise ValueError("group_size must be positive.")
@@ -82,8 +85,10 @@ def compute_group_advantages(
         std = math.sqrt(var)
         if std < eps:
             advantages.extend([0.0] * group_size)
-        else:
+        elif normalize_std:
             advantages.extend([(r - mean) / (std + eps) for r in grp])
+        else:
+            advantages.extend([r - mean for r in grp])
     return advantages
 
 
@@ -95,15 +100,16 @@ def grpo_tis_loss_torch(
     tis_clip: float | None = 2.0,
     logp_ref=None,
     kl_beta: float = 0.0,
+    length_norm: float | None = None,
 ):
-    """Differentiable PyTorch GRPO loss with FlashRL Token-level Importance Sampling.
+    """Differentiable PyTorch GRPO / Dr. GRPO loss with FlashRL Token-level Importance Sampling.
 
     Uses stop-gradient importance weights:
         w_t = clamp(exp(logp_train.detach() - logp_rollout), max=tis_clip)
-        L_pg = -sum(w_t * A_t * logp_train * mask) / sum(mask)
+        L_pg = -sum(w_t * A_t * logp_train * mask) / denom
 
-    When logp_train == logp_rollout (Bitwise RL, KL=0), w_t == 1.0 identically.
-    When FP8 rollout introduces mismatch, tis_clip bounds gradient spikes.
+    When length_norm is set (Dr. GRPO, e.g. max_tokens), denom = length_norm to eliminate
+    per-sequence response-length bias; otherwise denom = sum(mask).
     """
     import torch
 
@@ -116,21 +122,22 @@ def grpo_tis_loss_torch(
         clipped = torch.zeros_like(mask)
         weights = is_ratio
 
-    denom = mask.sum().clamp(min=1.0)
-    pg_loss = -(weights * advantages * logp_train * mask).sum() / denom
+    tok_count = mask.sum().clamp(min=1.0)
+    pg_denom = float(length_norm) if (length_norm is not None and length_norm > 0) else tok_count
+    pg_loss = -(weights * advantages * logp_train * mask).sum() / pg_denom
 
     kl_loss = torch.zeros((), device=logp_train.device, dtype=logp_train.dtype)
     if kl_beta > 0.0 and logp_ref is not None:
         ref_diff = (logp_ref - logp_train).clamp(-20.0, 20.0)
         k3 = torch.exp(ref_diff) - ref_diff - 1.0
-        kl_loss = (k3 * mask).sum() / denom
+        kl_loss = (k3 * mask).sum() / tok_count
 
     total_loss = pg_loss + kl_beta * kl_loss
     metrics = {
         "pg_loss": float(pg_loss.detach().item()),
         "kl_loss": float(kl_loss.detach().item()),
-        "tis_clip_frac": float((clipped * mask).sum().item() / denom.item()),
-        "mean_is_ratio": float((is_ratio * mask).sum().item() / denom.item()),
+        "tis_clip_frac": float((clipped * mask).sum().item() / tok_count.item()),
+        "mean_is_ratio": float((is_ratio * mask).sum().item() / tok_count.item()),
         "max_is_ratio": float((is_ratio * mask).max().item()),
     }
     return total_loss, metrics

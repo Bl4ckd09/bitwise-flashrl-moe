@@ -26,13 +26,13 @@ from bitwise_flashrl_moe.grpo import (
 )
 from bitwise_flashrl_moe.metrics import compute_expert_flip_rate, compute_logprob_mismatch
 
-FP8_MODES = ("fp8_no_tis", "fp8_tis", "fp8_rr")
+FP8_MODES = ("fp8_no_tis", "fp8_tis", "fp8_rr", "bitwise_fp8")
 ATTN_FP8_SUFFIXES = ("self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate")
 
 
 def configure_env(mode: str) -> dict[str, str]:
     applied: dict[str, str] = {"VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
-    if mode == "bitwise":
+    if mode in ("bitwise", "bitwise_fp8"):
         applied["VLLM_BATCH_INVARIANT"] = "1"
     for k, v in applied.items():
         os.environ[k] = v
@@ -40,7 +40,7 @@ def configure_env(mode: str) -> dict[str, str]:
 
 
 def mode_tis_clip(mode: str, tis_clip: float) -> float | None:
-    if mode in ("bitwise", "fp8_no_tis"):
+    if mode in ("bitwise", "bitwise_fp8", "fp8_no_tis"):
         return None
     return tis_clip if tis_clip > 0 else 2.0
 
@@ -243,7 +243,11 @@ def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trai
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", default="Qwen/Qwen3-30B-A3B")
-    p.add_argument("--mode", choices=("bitwise", "fp8_no_tis", "fp8_tis", "fp8_rr"), default="bitwise")
+    p.add_argument(
+        "--mode",
+        choices=("bitwise", "bitwise_fp8", "fp8_no_tis", "fp8_tis", "fp8_rr"),
+        default="bitwise",
+    )
     p.add_argument("--prompts", type=Path, default=None, help="Optional local JSON prompts file.")
     p.add_argument("--steps", type=int, default=3)
     p.add_argument("--prompts-per-step", type=int, default=2)
@@ -256,11 +260,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--router-lora-rank", type=int, default=8)
     p.add_argument("--expert-lora-rank", type=int, default=0)
     p.add_argument("--tis-clip", type=float, default=2.0)
+    p.add_argument("--loss-type", choices=("grpo", "dr_grpo"), default="grpo")
     p.add_argument("--format-bonus", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gpu-mem-util", type=float, default=0.85)
     p.add_argument("--eval-samples", type=int, default=0)
     p.add_argument("--pack-batch", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--zero-copy", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--out-dir", type=Path, default=Path("results"))
     p.add_argument("--save-lora-path", type=Path, default=None)
     return p.parse_args()
@@ -283,18 +289,33 @@ def main() -> None:
     torch.manual_seed(args.seed)
     data = load_math_dataset(args.prompts, args.seed, split="train")
 
+    use_zero_copy = bool(args.zero_copy and args.mode in ("bitwise", "bitwise_fp8") and args.expert_lora_rank == 0)
+    use_coresident_fp8 = bool(args.zero_copy and is_fp8 and not use_zero_copy)
+    use_sleep_offload = not (use_zero_copy or use_coresident_fp8)
+
+    if use_zero_copy:
+        gpu_util = min(args.gpu_mem_util, 0.72)
+    elif use_coresident_fp8:
+        gpu_util = min(args.gpu_mem_util, 0.34)
+    else:
+        gpu_util = args.gpu_mem_util
+
     llm_kwargs = dict(
         model=args.model,
         dtype="bfloat16",
         seed=args.seed,
-        gpu_memory_utilization=args.gpu_mem_util,
-        enable_sleep_mode=True,
+        gpu_memory_utilization=gpu_util,
+        enable_sleep_mode=use_sleep_offload,
         enable_return_routed_experts=True,
     )
     if is_fp8:
         llm_kwargs["quantization"] = "fp8"
+    if args.mode == "bitwise_fp8":
+        # Keep CUDA graphs for full FP8 decode speed while disabling Inductor norm/RoPE fusion
+        # so vLLM uses the exact same vllm_c RMSNorm/RoPE kernels as BitwiseQwen3MoE (KL = 0.0).
+        llm_kwargs["compilation_config"] = {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}
     llm = LLM(**llm_kwargs)
-    if args.mode == "bitwise":
+    if args.mode in ("bitwise", "bitwise_fp8"):
         from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
 
         init_batch_invariance()
@@ -311,24 +332,46 @@ def main() -> None:
             flush=True,
         )
 
-    llm.sleep(level=1)
-    torch.cuda.empty_cache()
+    if use_zero_copy:
+        holder: dict = {}
 
-    hf_model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        dtype=torch.bfloat16,
-        device_map="cuda",
-    )
-    trainer = BitwiseQwen3MoEForCausalLM(
-        hf_model,
-        lora_rank=args.lora_rank,
-        lora_alpha=float(args.lora_alpha),
-        router_lora_rank=args.router_lora_rank,
-        expert_lora_rank=args.expert_lora_rank,
-    )
-    del hf_model
-    gc.collect()
-    torch.cuda.empty_cache()
+        def _build_zero_copy(vllm_model):
+            holder["trainer"] = BitwiseQwen3MoEForCausalLM.from_vllm_model(
+                vllm_model,
+                lora_rank=args.lora_rank,
+                lora_alpha=float(args.lora_alpha),
+                router_lora_rank=args.router_lora_rank,
+            )
+
+        llm.apply_model(_build_zero_copy)
+        trainer = holder["trainer"]
+        print("[memory] zero-copy shared GPU weights active (0 HF reload, 0 CPU offload)", flush=True)
+    else:
+        if use_sleep_offload:
+            llm.sleep(level=1)
+            torch.cuda.empty_cache()
+
+        hf_model = AutoModelForCausalLM.from_pretrained(
+            args.model,
+            dtype=torch.bfloat16,
+            device_map="cuda",
+        )
+        trainer = BitwiseQwen3MoEForCausalLM(
+            hf_model,
+            lora_rank=args.lora_rank,
+            lora_alpha=float(args.lora_alpha),
+            router_lora_rank=args.router_lora_rank,
+            expert_lora_rank=args.expert_lora_rank,
+        )
+        del hf_model
+        gc.collect()
+        torch.cuda.empty_cache()
+        if use_coresident_fp8:
+            print(
+                f"[memory] co-resident FP8 vLLM (util={gpu_util:.2f}) + BF16 trainer in HBM (0 CPU offload)",
+                flush=True,
+            )
+
     trainer.gradient_checkpointing_enable()
     optimizer = torch.optim.AdamW(
         [p for p in trainer.parameters() if p.requires_grad],
@@ -346,7 +389,7 @@ def main() -> None:
     step_records: list[dict] = []
     run_t0 = time.perf_counter()
     num_layers = len(trainer.layers)
-    vllm_asleep = True
+    vllm_asleep = use_sleep_offload
     trainer_on_gpu = True
 
     for step in range(1, args.steps + 1):
@@ -355,12 +398,13 @@ def main() -> None:
         prompts = [b["prompt"] for b in batch]
         golds = [b["answer"] for b in batch]
 
-        if trainer_on_gpu:
-            _offload_trainer(trainer, optimizer)
-            trainer_on_gpu = False
-        if vllm_asleep:
-            llm.wake_up()
-            vllm_asleep = False
+        if use_sleep_offload:
+            if trainer_on_gpu:
+                _offload_trainer(trainer, optimizer)
+                trainer_on_gpu = False
+            if vllm_asleep:
+                llm.wake_up()
+                vllm_asleep = False
 
         sampling = SamplingParams(
             n=args.group_size,
@@ -398,13 +442,18 @@ def main() -> None:
                     }
                 )
 
-        advantages = compute_group_advantages(rewards, group_size=args.group_size)
+        advantages = compute_group_advantages(
+            rewards,
+            group_size=args.group_size,
+            normalize_std=(args.loss_type == "grpo"),
+        )
 
-        llm.sleep(level=1)
-        vllm_asleep = True
-        torch.cuda.empty_cache()
-        _reload_trainer(trainer, optimizer)
-        trainer_on_gpu = True
+        if use_sleep_offload:
+            llm.sleep(level=1)
+            vllm_asleep = True
+            torch.cuda.empty_cache()
+            _reload_trainer(trainer, optimizer)
+            trainer_on_gpu = True
 
         train_t0 = time.perf_counter()
         trainer.train()
@@ -488,6 +537,7 @@ def main() -> None:
                             adv_t,
                             mask_t,
                             tis_clip=tis_clip,
+                            length_norm=(float(args.max_tokens) if args.loss_type == "dr_grpo" else None),
                         )
                         scaled = loss / max(len(trajectories), 1)
                         total_loss = scaled if total_loss is None else (total_loss + scaled)
@@ -501,10 +551,28 @@ def main() -> None:
                 if requires_grad and total_loss is not None:
                     total_loss.backward()
 
+        def _chunk_by_tokens(items: list[tuple[dict, float]], max_toks: int = 8192) -> list[list[tuple[dict, float]]]:
+            chunks: list[list[tuple[dict, float]]] = []
+            cur: list[tuple[dict, float]] = []
+            cur_toks = 0
+            for item in items:
+                sl = len(item[0]["prompt_ids"]) + len(item[0]["gen_ids"])
+                if cur and cur_toks + sl > max_toks:
+                    chunks.append(cur)
+                    cur = []
+                    cur_toks = 0
+                cur.append(item)
+                cur_toks += sl
+            if cur:
+                chunks.append(cur)
+            return chunks
+
         non_empty = [(t, a) for t, a in zip(trajectories, advantages) if t["gen_ids"]]
         if args.pack_batch:
-            _process_packed_group([(t, a) for t, a in non_empty if a != 0.0], requires_grad=True)
-            _process_packed_group([(t, a) for t, a in non_empty if a == 0.0], requires_grad=False)
+            for chunk in _chunk_by_tokens([(t, a) for t, a in non_empty if a != 0.0]):
+                _process_packed_group(chunk, requires_grad=True)
+            for chunk in _chunk_by_tokens([(t, a) for t, a in non_empty if a == 0.0]):
+                _process_packed_group(chunk, requires_grad=False)
         else:
             for traj, adv in non_empty:
                 _process_packed_group([(traj, adv)], requires_grad=(adv != 0.0))
@@ -522,10 +590,11 @@ def main() -> None:
             (name, tensor.detach().contiguous().clone())
             for name, tensor in trainer.iter_vllm_merged_weights()
         ]
-        _offload_trainer(trainer, optimizer)
-        trainer_on_gpu = False
-        llm.wake_up()
-        vllm_asleep = False
+        if use_sleep_offload:
+            _offload_trainer(trainer, optimizer)
+            trainer_on_gpu = False
+            llm.wake_up()
+            vllm_asleep = False
         sync_sec = sync_lora_to_vllm(llm, weights, is_fp8=is_fp8, trainer=trainer)
         del weights
 
@@ -586,6 +655,8 @@ def main() -> None:
         "mode": args.mode,
         "env": applied_env,
         "tis_clip": tis_clip,
+        "loss_type": args.loss_type,
+        "max_tokens": args.max_tokens,
         "steps": args.steps,
         "prompts_per_step": args.prompts_per_step,
         "group_size": args.group_size,
