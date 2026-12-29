@@ -18,8 +18,10 @@ import random
 import time
 
 from bitwise_flashrl_moe.grpo import (
+    chunked_lm_head_logprobs,
     compute_group_advantages,
     extract_boxed,
+    filter_active_prompt_groups,
     grpo_tis_loss_torch,
     gspo_loss_torch,
     math_reward,
@@ -272,6 +274,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-samples", type=int, default=0)
     p.add_argument("--pack-batch", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--zero-copy", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--lm-head-chunk-size",
+        type=int,
+        default=1024,
+        help="Chunk size (tokens) for checkpointed lm_head + log_softmax (0 disables chunking).",
+    )
+    p.add_argument(
+        "--dapo-dynamic-sampling",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Oversample prompts and filter zero-variance groups (DAPO dynamic sampling).",
+    )
+    p.add_argument("--dapo-oversample-factor", type=float, default=1.5)
+    p.add_argument("--dapo-max-resample-rounds", type=int, default=1)
     p.add_argument("--out-dir", type=Path, default=Path("results"))
     p.add_argument("--save-lora-path", type=Path, default=None)
     return p.parse_args()
@@ -397,12 +413,11 @@ def main() -> None:
     num_layers = len(trainer.layers)
     vllm_asleep = use_sleep_offload
     trainer_on_gpu = True
+    data_cursor = 0
 
     for step in range(1, args.steps + 1):
         step_t0 = time.perf_counter()
-        batch = [data[(step * args.prompts_per_step + i) % len(data)] for i in range(args.prompts_per_step)]
-        prompts = [b["prompt"] for b in batch]
-        golds = [b["answer"] for b in batch]
+        torch.cuda.reset_peak_memory_stats()
 
         if use_sleep_offload:
             if trainer_on_gpu:
@@ -412,41 +427,102 @@ def main() -> None:
                 llm.wake_up()
                 vllm_asleep = False
 
-        sampling = SamplingParams(
-            n=args.group_size,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            seed=args.seed + step,
-            logprobs=1,
-        )
-        roll_t0 = time.perf_counter()
-        outputs = llm.generate(prompts, sampling)
-        rollout_sec = time.perf_counter() - roll_t0
+        def _generate_prompt_groups(num_prompts: int, sample_seed: int):
+            nonlocal data_cursor
+            batch = [data[(data_cursor + i) % len(data)] for i in range(num_prompts)]
+            data_cursor = (data_cursor + num_prompts) % len(data)
+            prompts = [b["prompt"] for b in batch]
+            golds = [b["answer"] for b in batch]
+            sampling = SamplingParams(
+                n=args.group_size,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                seed=sample_seed,
+                logprobs=1,
+            )
+            t_gen0 = time.perf_counter()
+            outputs = llm.generate(prompts, sampling)
+            gen_sec = time.perf_counter() - t_gen0
+
+            groups = []
+            gen_tokens = 0
+            for out, gold in zip(outputs, golds):
+                prompt_ids = list(out.prompt_token_ids)
+                g_trajs = []
+                g_rewards = []
+                g_boxed = 0
+                for seq in out.outputs:
+                    gen_ids = list(seq.token_ids)
+                    gen_tokens += len(gen_ids)
+                    if extract_boxed(seq.text) is not None:
+                        g_boxed += 1
+                    g_rewards.append(math_reward(seq.text, gold, format_bonus=args.format_bonus))
+                    roll_lps = (
+                        [seq.logprobs[i][tid].logprob for i, tid in enumerate(gen_ids)] if gen_ids else []
+                    )
+                    re_arr = seq.routed_experts
+                    g_trajs.append(
+                        {
+                            "prompt_ids": prompt_ids,
+                            "gen_ids": gen_ids,
+                            "roll_lps": roll_lps,
+                            "routed_experts": re_arr.copy() if re_arr is not None else None,
+                        }
+                    )
+                groups.append((g_trajs, g_rewards, g_boxed))
+            return groups, gen_sec, gen_tokens
+
+        rollout_sec = 0.0
+        total_gen_tokens = 0
+        dapo_groups_generated = 0
+        dapo_groups_active = 0
+        dapo_resample_rounds = 0
+
+        if args.dapo_dynamic_sampling:
+            target_active = max(args.prompts_per_step, 1)
+            init_prompts = max(target_active, int(round(target_active * max(args.dapo_oversample_factor, 1.0))))
+            active_groups: list[tuple[list[dict], list[float], int]] = []
+            last_groups: list[tuple[list[dict], list[float], int]] = []
+            max_rounds = max(args.dapo_max_resample_rounds, 0)
+            for r_idx in range(max_rounds + 1):
+                if r_idx == 0:
+                    n_req = init_prompts
+                else:
+                    dapo_resample_rounds += 1
+                    missing = target_active - len(active_groups)
+                    n_req = min(init_prompts, max(missing, int(round(missing * max(args.dapo_oversample_factor, 1.0)))))
+                groups, g_sec, g_toks = _generate_prompt_groups(n_req, args.seed + step * 100 + r_idx)
+                rollout_sec += g_sec
+                total_gen_tokens += g_toks
+                dapo_groups_generated += len(groups)
+                last_groups = groups
+                flat_r = [r for _, g_rew, _ in groups for r in g_rew]
+                act_idx, _ = filter_active_prompt_groups(flat_r, group_size=args.group_size)
+                dapo_groups_active += len(act_idx)
+                for idx in act_idx:
+                    active_groups.append(groups[idx])
+                if len(active_groups) >= target_active:
+                    break
+            kept_groups = active_groups[:target_active] if active_groups else last_groups[:target_active]
+        else:
+            groups, g_sec, g_toks = _generate_prompt_groups(args.prompts_per_step, args.seed + step)
+            rollout_sec = g_sec
+            total_gen_tokens = g_toks
+            dapo_groups_generated = len(groups)
+            flat_r = [r for _, g_rew, _ in groups for r in g_rew]
+            act_idx, _ = filter_active_prompt_groups(flat_r, group_size=args.group_size)
+            dapo_groups_active = len(act_idx)
+            kept_groups = groups
 
         trajectories = []
         rewards: list[float] = []
         boxed_count = 0
-        total_gen_tokens = 0
-        for out, gold in zip(outputs, golds):
-            prompt_ids = list(out.prompt_token_ids)
-            for seq in out.outputs:
-                gen_ids = list(seq.token_ids)
-                total_gen_tokens += len(gen_ids)
-                if extract_boxed(seq.text) is not None:
-                    boxed_count += 1
-                rewards.append(math_reward(seq.text, gold, format_bonus=args.format_bonus))
-                roll_lps = (
-                    [seq.logprobs[i][tid].logprob for i, tid in enumerate(gen_ids)] if gen_ids else []
-                )
-                re_arr = seq.routed_experts
-                trajectories.append(
-                    {
-                        "prompt_ids": prompt_ids,
-                        "gen_ids": gen_ids,
-                        "roll_lps": roll_lps,
-                        "routed_experts": re_arr.copy() if re_arr is not None else None,
-                    }
-                )
+        for g_trajs, g_rew, g_boxed in kept_groups:
+            trajectories.extend(g_trajs)
+            rewards.extend(g_rew)
+            boxed_count += g_boxed
+        dapo_groups_kept = len(kept_groups)
+        dapo_zero_var_frac = 1.0 - (dapo_groups_active / max(dapo_groups_generated, 1))
 
         advantages = compute_group_advantages(
             rewards,
@@ -497,24 +573,53 @@ def main() -> None:
                     forced_cat = torch.cat(f_list, dim=0)
 
             with torch.set_grad_enabled(requires_grad):
-                packed_logits = trainer.forward_packed(
+                use_chunked_head = args.lm_head_chunk_size > 0
+                packed_out = trainer.forward_packed(
                     seq_tensors,
                     forced_routed_experts=forced_cat,
                     capture_routing=log_metrics,
+                    return_hidden_states=use_chunked_head,
                 )
                 tr_routing = trainer.collect_captured_routing() if log_metrics else []
+
+                if use_chunked_head:
+                    gen_h_list = []
+                    gen_t_list = []
+                    gen_lens = []
+                    offset = 0
+                    for (traj, _), st in zip(items, seq_tensors):
+                        sl = int(st.shape[0])
+                        start = len(traj["prompt_ids"]) - 1
+                        end = start + len(traj["gen_ids"])
+                        gen_h_list.append(packed_out[offset + start : offset + end])
+                        gen_t_list.append(torch.tensor(traj["gen_ids"], dtype=torch.long, device="cuda"))
+                        gen_lens.append(len(traj["gen_ids"]))
+                        offset += sl
+                    cat_lps = chunked_lm_head_logprobs(
+                        torch.cat(gen_h_list, dim=0),
+                        trainer.lm_head_weight,
+                        torch.cat(gen_t_list, dim=0),
+                        chunk_size=args.lm_head_chunk_size,
+                    )
+                    per_seq_lps = list(torch.split(cat_lps, gen_lens, dim=0))
+                else:
+                    per_seq_lps = []
+                    offset = 0
+                    for (traj, _), st in zip(items, seq_tensors):
+                        sl = int(st.shape[0])
+                        seq_logits = packed_out[offset : offset + sl]
+                        start = len(traj["prompt_ids"]) - 1
+                        end = start + len(traj["gen_ids"])
+                        log_probs = F.log_softmax(seq_logits[start:end].float(), dim=-1)
+                        target = torch.tensor(traj["gen_ids"], dtype=torch.long, device="cuda")
+                        per_seq_lps.append(log_probs.gather(-1, target.unsqueeze(-1)).squeeze(-1))
+                        offset += sl
+
                 total_loss = None
                 offset = 0
-                for (traj, adv), st in zip(items, seq_tensors):
+                for (traj, adv), st, train_lps in zip(items, seq_tensors, per_seq_lps):
                     sl = int(st.shape[0])
                     prompt_ids = traj["prompt_ids"]
-                    gen_ids = traj["gen_ids"]
-                    seq_logits = packed_logits[offset : offset + sl]
-                    start = len(prompt_ids) - 1
-                    end = start + len(gen_ids)
-                    log_probs = F.log_softmax(seq_logits[start:end].float(), dim=-1)
-                    target = torch.tensor(gen_ids, dtype=torch.long, device="cuda")
-                    train_lps = log_probs.gather(-1, target.unsqueeze(-1)).squeeze(-1)
 
                     if log_metrics:
                         all_roll_lps.extend(traj["roll_lps"])
@@ -651,6 +756,7 @@ def main() -> None:
             kl_k3 = 0.0
             max_abs_diff = 0.0
             bitwise_exact_frac = 1.0
+        peak_hbm_gb = torch.cuda.max_memory_allocated() / 1e9
         rec = {
             "step": step,
             "mean_reward": sum(rewards) / max(len(rewards), 1),
@@ -659,6 +765,12 @@ def main() -> None:
             "rollout_tok_per_sec": total_gen_tokens / max(rollout_sec, 1e-6),
             "train_sec": train_sec,
             "sync_sec": sync_sec,
+            "peak_hbm_gb": peak_hbm_gb,
+            "dapo_groups_generated": dapo_groups_generated,
+            "dapo_groups_active": dapo_groups_active,
+            "dapo_groups_kept": dapo_groups_kept,
+            "dapo_zero_var_frac": dapo_zero_var_frac,
+            "dapo_resample_rounds": dapo_resample_rounds,
             "kl_k3": kl_k3,
             "max_abs_diff": max_abs_diff,
             "bitwise_exact_frac": bitwise_exact_frac,
@@ -679,8 +791,8 @@ def main() -> None:
             f"[step {step}/{args.steps}] mode={args.mode} rew={rec['mean_reward']:.3f} "
             f"boxed={rec['boxed_frac']:.3f} tok/s={rec['rollout_tok_per_sec']:.1f} "
             f"kl_k3={kl_k3:.2e} max_diff={max_abs_diff:.3f} "
-            f"flip={rec['expert_flip_rate']['any_flip_frac']} "
-            f"sync={sync_sec:.2f}s",
+            f"act={dapo_groups_active}/{dapo_groups_generated} "
+            f"hbm={peak_hbm_gb:.1f}GB sync={sync_sec:.2f}s",
             flush=True,
         )
 
@@ -704,12 +816,19 @@ def main() -> None:
         "steps": args.steps,
         "prompts_per_step": args.prompts_per_step,
         "group_size": args.group_size,
+        "lm_head_chunk_size": args.lm_head_chunk_size,
+        "dapo_dynamic_sampling": args.dapo_dynamic_sampling,
+        "dapo_oversample_factor": args.dapo_oversample_factor,
         "lora_rank": args.lora_rank,
         "router_lora_rank": args.router_lora_rank,
         "expert_lora_rank": args.expert_lora_rank,
         "total_sec": time.perf_counter() - run_t0,
         "mean_rollout_tok_per_sec": (
             sum(r["rollout_tok_per_sec"] for r in step_records) / max(len(step_records), 1)
+        ),
+        "max_peak_hbm_gb": max((r["peak_hbm_gb"] for r in step_records), default=0.0),
+        "mean_dapo_zero_var_frac": (
+            sum(r["dapo_zero_var_frac"] for r in step_records) / max(len(step_records), 1)
         ),
         "mean_kl_k3": sum(r["kl_k3"] for r in step_records) / max(len(step_records), 1),
         "max_abs_diff": max((r["max_abs_diff"] for r in step_records), default=0.0),

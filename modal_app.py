@@ -39,6 +39,7 @@ image = (
     .add_local_file(ROOT / "scripts/bench_moe_speedup.py", "/app/scripts/bench_moe_speedup.py")
     .add_local_file(ROOT / "scripts/verify_expert_lora.py", "/app/scripts/verify_expert_lora.py")
     .add_local_file(ROOT / "scripts/verify_bitwise_fp8_moe.py", "/app/scripts/verify_bitwise_fp8_moe.py")
+    .add_local_file(ROOT / "scripts/profile_bitwise_fp8_step.py", "/app/scripts/profile_bitwise_fp8_step.py")
     .add_local_file(ROOT / "prompts_math.json", "/app/prompts_math.json")
 )
 
@@ -170,6 +171,10 @@ def run_grpo_moe(
     lora_rank: int = 32,
     router_lora_rank: int = 8,
     expert_lora_rank: int = 0,
+    lm_head_chunk_size: int = 1024,
+    dapo_dynamic_sampling: bool = False,
+    dapo_oversample_factor: float = 1.5,
+    dapo_max_resample_rounds: int = 1,
     prompts_file: str = "",
     ckpt_dir: str = "/data/checkpoints",
 ) -> dict:
@@ -210,11 +215,19 @@ def run_grpo_moe(
         str(router_lora_rank),
         "--expert-lora-rank",
         str(expert_lora_rank),
+        "--lm-head-chunk-size",
+        str(lm_head_chunk_size),
+        "--dapo-oversample-factor",
+        str(dapo_oversample_factor),
+        "--dapo-max-resample-rounds",
+        str(dapo_max_resample_rounds),
         "--out-dir",
         str(out_dir),
         "--save-lora-path",
         f"{ckpt_dir}/{slug}_{mode}_s{seed}.pt",
     ]
+    if dapo_dynamic_sampling:
+        cmd.append("--dapo-dynamic-sampling")
     if prompts_file:
         cmd.extend(["--prompts", prompts_file])
 
@@ -327,6 +340,21 @@ def run_verify_bitwise_fp8() -> None:
     subprocess.run(["python", "/app/scripts/verify_bitwise_fp8_moe.py"], check=True, env=env)
 
 
+@app.function(
+    image=image,
+    gpu="H200",
+    volumes={"/data": DATA_VOL},
+    timeout=900,
+    retries=0,
+)
+def run_profile_fp8_step() -> dict:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "/app/src"
+    subprocess.run(["python", "/app/scripts/profile_bitwise_fp8_step.py"], check=True, env=env)
+    DATA_VOL.commit()
+    return json.loads(Path("/data/results/profile_bitwise_fp8_step.json").read_text())
+
+
 @app.local_entrypoint()
 def main(
     model: str = "Qwen/Qwen3-30B-A3B",
@@ -349,6 +377,10 @@ def main(
     lora_rank: int = 32,
     router_lora_rank: int = 8,
     expert_lora_rank: int = 0,
+    lm_head_chunk_size: int = 1024,
+    dapo_dynamic_sampling: bool = False,
+    dapo_oversample_factor: float = 1.5,
+    dapo_max_resample_rounds: int = 1,
     prompts_file: str = "",
     ckpt_dir: str = "/data/checkpoints",
     eval_bf16: bool = False,
@@ -356,6 +388,7 @@ def main(
     bench_speedup: bool = False,
     verify_expert_lora: bool = False,
     verify_bitwise_fp8: bool = False,
+    profile_fp8_step: bool = False,
     out_tag: str = "",
 ) -> None:
     if inspect_sources:
@@ -366,6 +399,13 @@ def main(
         return
     if verify_bitwise_fp8:
         run_verify_bitwise_fp8.remote()
+        return
+    if profile_fp8_step:
+        report = run_profile_fp8_step.remote()
+        local_out = ROOT / "results" / "profile_bitwise_fp8_step.json"
+        local_out.parent.mkdir(parents=True, exist_ok=True)
+        local_out.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Saved report to {local_out}")
         return
     if bench_speedup:
         report = run_bench_speedup.remote(model=model)
@@ -405,6 +445,10 @@ def main(
             lora_rank=lora_rank,
             router_lora_rank=router_lora_rank,
             expert_lora_rank=expert_lora_rank,
+            lm_head_chunk_size=lm_head_chunk_size,
+            dapo_dynamic_sampling=dapo_dynamic_sampling,
+            dapo_oversample_factor=dapo_oversample_factor,
+            dapo_max_resample_rounds=dapo_max_resample_rounds,
             prompts_file=remote_prompts,
             ckpt_dir=ckpt_dir,
         )

@@ -14,6 +14,7 @@ This repo ports the dense [bitwise-flashrl](https://github.com/Bl4ckd09/bitwise-
 6. **`bitwise_fp8` hits exact `KL = 0.0` and 0.0% flips in FP8 across 100 live RL steps at 29.0 GiB model VRAM.** Wrapping vLLM's live `CutlassFp8LinearKernel` and `FusedMoEKernel` in custom autograd functions with Straight-Through Estimator (STE) BF16/grouped-GEMM backward, and disabling Inductor norm fusion while keeping `FULL_DECODE_ONLY` CUDA graphs, sustains `kl_k3 = 0.0` and `0.0%` flips at `948.6 tok/s` (`11.3s/step`, `0.029s` live FP8 sync) and lifts fair BF16 MATH-500 accuracy from 34.7% to 50.7% (+16.0 pts, 1 seed `s42`).
 7. Unfreezing all 6,144 experts (`expert_lora_rank=8`) over 100 steps pushes BF16 `bitwise` to 55.3% (+20.7 pts over 34.7% base), and raising `max_tokens` to 2048 with Dr. GRPO lifts the base model to 45.3% (+10.6 pts) and both `bitwise` and `fp8_rr` to 52.7% after 60 steps.
 8. **Matched 2x2 ablation at 2048 tokens (`exp=0`, `lr=5e-5`, 4 PPO epochs) isolates both effects: GSPO lifts standard FP8 from 36.7% to 75.3% (+38.7 pts), while `bitwise_fp8` (`KL=0.0`) rescues token PPO from 36.7% to 68.0% (+31.3 pts) and reaches 72.7% +/- 5.8% across 3 seeds on MATH-500 (`76.7 / 75.3 / 66.0%`) plus 91.6% +/- 2.7% on external GSM8K (`94.0 / 92.0 / 88.7%`) at 29.0 GiB model VRAM.** Under the earlier 1024-token off-policy stress test (`lr=8e-5`), `fp8_tis`, `fp8_rr`, and unclipped `bitwise_fp8` all collapsed to 0.0%, while 3-seed `bitwise_fp8` + GSPO averaged 57.8% +/- 13.1% (0/3 collapses).
+9. **H200 Amdahl profiling ruled out custom FP8 backward kernels and unlocked a 3.46x rollout speedup plus 11.0 GiB lower peak HBM.** Profiling `bitwise_fp8` on 1x H200 showed MoE FP8-to-BF16 dequant is only 1.6% of 1-epoch E2E (4.7% of 4-epoch GSPO), while BS=8 rollout took 63.1% to 87.3% and unchunked `lm_head` + `log_softmax` added 17.4 GiB of peak HBM. Raising rollout batch size to 48 sequences with DAPO zero-variance filtering (`41.3%` filtered) and 1024-token chunked `lm_head` lifted rollout throughput from `776.5` to `2,690.5 tok/s` (`3,335 tok/s` peak), cut peak HBM from `54.2` to `43.2 GiB`, preserved exact `kl_k3 = 0.0`, and reached `74.0%` fair BF16 MATH-500 (`111/150`) in 10 steps (`s42`).
 
 ## Phase 1 Static Mismatch, Batch Invariance, and 48-Layer Routing Flips
 
@@ -156,6 +157,27 @@ Replicating `bitwise_fp8` + GSPO across 3 seeds (`s42/s43/s44`, 120 total steps,
 
 ![Matched 2x2 ablation and 3-seed transfer](results/charts/moe_2x2_ablation_2048.png)
 
+## H200 Amdahl Profile, Batched DAPO Sampling, and Chunked `lm_head`
+
+Before writing custom FP8-native MoE backward kernels, `scripts/profile_bitwise_fp8_step.py` profiled every stage of a `bitwise_fp8` step on 1x H200 (`8 seqs`, `8,192` generated tokens, `1,024.4 tok/s`):
+
+| Stage (`Qwen3-30B-A3B`, 1x H200) | 1-Epoch s/step (%) | 4-Epoch GSPO s/step (%) | Key Observation |
+|---|---:|---:|---|
+| Rollout (`llm.generate`, BS=8) | 8.00s (87.3%) | 8.00s (63.1%) | Primary bottleneck (742k KV cache mostly idle) |
+| MoE FP8-to-BF16 dequant (48L) | 0.15s (1.6%) | 0.60s (4.7%) | 3.12 ms/layer (too small to justify custom kernel) |
+| MoE `torch._grouped_mm` bwd (48L) | 0.32s (3.5%) | 1.27s (10.1%) | 6.63 ms/layer (sort/gather 0.42 ms/layer) |
+| `lm_head` + `log_softmax` (fwd+bwd) | 0.03s (0.3%) | 0.12s (0.9%) | +17.4 GiB extra peak HBM (54.2 GiB total) |
+| Attn, norm, recompute, sync | 0.67s (7.3%) | 2.68s (21.2%) | Forward 48L is 0.21s, live FP8 sync is 0.03s |
+
+Because rollout dominated E2E time and unchunked `lm_head` dominated activation HBM, we targeted both directly. Adding `chunked_lm_head_logprobs` (`--lm-head-chunk-size 1024`, computing logits only on generated tokens via checkpointed 1024-token slices) and DAPO dynamic zero-variance filtering (`--dapo-dynamic-sampling --dapo-oversample-factor 1.5`, 48 sequences per vLLM call keeping 32 active sequences per step) produced the following 2048-token `bitwise_fp8` + GSPO comparison on `s42`:
+
+| Config (`bitwise_fp8` + GSPO, 2048 tok, `s42`) | Rollout tok/s | Peak HBM | `kl_k3` | Wall Time (Rollouts) | Fair BF16 MATH-500 (`n=150`) |
+|---|---:|---:|---:|---|---:|
+| Baseline BS=8, 40 steps, unchunked | 776.5 | 54.2 GiB | 0.0 | 14.3 min (320 total) | 76.7% (3-seed 72.7%) |
+| Batched BS=48 + DAPO + chunked `lm_head`, 10 steps | 2,690.5 (3.46x) | 43.2 GiB | 0.0 | 13.1 min (540 gen / 304 active) | 74.0% (111/150, +28.7) |
+
+On 0-resample steps, batched FP8 decode reached `3,221` to `3,335 tok/s` (4.29x over BS=8), shifting the H200 out of memory-bandwidth-bound decode (`37-39%` rollout share) into compute-bound training while filtering `41.3%` zero-variance groups and preserving `kl_k3 = 0.0` on all 10 steps.
+
 ## Reproducing
 
 Run CPU unit tests locally:
@@ -186,10 +208,10 @@ Run GRPO, Dr. GRPO, or multi-epoch GSPO (`bitwise_fp8` + GSPO reaches 66.0% at 1
 modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --loss-type gspo \
   --ppo-epochs 4 --lr 5e-5 --seed 42 --steps 40 --max-tokens 2048 --eval-samples 0
 modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --loss-type gspo \
-  --ppo-epochs 4 --lr 8e-5 --seed 42 --steps 40 --max-tokens 1024 --eval-samples 0
-modal-pick run modal_app.py --train-grpo --grpo-mode fp8_gspo --expert-lora-rank 8 \
-  --ppo-epochs 4 --lr 8e-5 --seed 42 --steps 40 --max-tokens 1024 --eval-samples 0
+  --ppo-epochs 4 --lr 5e-5 --seed 42 --steps 10 --prompts-per-step 8 --group-size 4 \
+  --max-tokens 2048 --lm-head-chunk-size 1024 --dapo-dynamic-sampling --eval-samples 0
 modal-pick run modal_app.py --eval-bf16 --eval-samples 150 --max-tokens 2048
+modal-pick run modal_app.py --profile-fp8-step
 modal-pick run modal_app.py --bench-speedup
 ```
 
@@ -203,7 +225,8 @@ python3 scripts/plot_results.py
 
 - `src/bitwise_flashrl_moe/bitwise_qwen3_moe.py`: Differentiable batch-invariant Qwen3-MoE LoRA trainer (BF16 and zero-copy FP8 STE, grouped-GEMM backward, Routing Replay)
 - `src/bitwise_flashrl_moe/metrics.py`: Logprob mismatch (`kl_k1`, `kl_k3`, IS ratios) and top-k expert flip metrics
-- `src/bitwise_flashrl_moe/grpo.py`: Verifiable math reward, GRPO and Dr. GRPO advantages, FlashRL TIS loss, token PPO loss, and sequence-level GSPO loss
+- `src/bitwise_flashrl_moe/grpo.py`: Verifiable math reward, GRPO and Dr. GRPO advantages, FlashRL TIS loss, token PPO loss, sequence-level GSPO loss, DAPO zero-variance group filtering, and chunked `lm_head` log-probs
+- `scripts/profile_bitwise_fp8_step.py`: H200 CUDA-event profiler for `bitwise_fp8` rollout, MoE FP8 dequant, `torch._grouped_mm` backward, and `lm_head` HBM
 - `scripts/check_moe_mismatch.py`: Phase 1 static mismatch, BS=1 vs BS=8 invariance, and 48-layer routing flip audit
 - `scripts/verify_bitwise_moe.py`: Phase 2 BF16 `KL = 0.0`, `0.0%` flip, and backward gradient verifier
 - `scripts/verify_bitwise_fp8_moe.py`: Phase 2 FP8 `KL = 0.0` and per-layer routing flip diagnostic
