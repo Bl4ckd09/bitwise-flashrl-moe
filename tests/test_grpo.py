@@ -98,3 +98,32 @@ def test_dr_grpo_advantages_and_fixed_length_norm():
     # GRPO divides sum (2.0) by 2 -> 1.0; Dr. GRPO divides sum (2.0) by 2048.0
     assert abs(loss_grpo.item() - 1.0) < 1e-5
     assert abs(loss_dr.item() - (2.0 / 2048.0)) < 1e-7
+
+
+def test_gspo_sequence_level_is_and_ppo_clipping():
+    from bitwise_flashrl_moe.grpo import gspo_loss_torch
+
+    # 1. On-policy (logp_train == logp_rollout): s_i == 1.0, uniform gradient -adv / N
+    lp = torch.tensor([-1.0, -2.0, -0.5, -1.5], requires_grad=True)
+    roll = lp.detach().clone()
+    adv = torch.full_like(lp, 1.0)
+    mask = torch.ones_like(lp)
+    loss, m = gspo_loss_torch(lp, roll, adv, mask, clip_eps=0.1)
+    assert m["mean_is_ratio"] == pytest.approx(1.0)
+    assert m["tis_clip_frac"] == 0.0
+    loss.backward()
+    assert torch.allclose(lp.grad, torch.full_like(lp, -0.25), atol=1e-6)
+
+    # 2. Positive advantage clipped when s_i > 1 + eps -> zero gradient
+    lp_hi = torch.tensor([0.0, 0.0], requires_grad=True)
+    roll_lo = torch.tensor([-0.5, -0.5])  # s_i = exp(0.5) = 1.6487 > 1.1
+    loss_hi, m_hi = gspo_loss_torch(lp_hi, roll_lo, torch.ones(2), torch.ones(2), clip_eps=0.1)
+    assert m_hi["tis_clip_frac"] == 1.0
+    loss_hi.backward()
+    assert torch.allclose(lp_hi.grad, torch.zeros(2))
+
+    # 3. Negative advantage NOT clipped when s_i > 1 + eps -> nonzero gradient pushing prob down
+    lp_neg = torch.tensor([0.0, 0.0], requires_grad=True)
+    loss_neg, _ = gspo_loss_torch(lp_neg, roll_lo, -torch.ones(2), torch.ones(2), clip_eps=0.1)
+    loss_neg.backward()
+    assert (lp_neg.grad > 0).all()

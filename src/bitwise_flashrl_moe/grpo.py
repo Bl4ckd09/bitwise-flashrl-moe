@@ -141,3 +141,40 @@ def grpo_tis_loss_torch(
         "max_is_ratio": float((is_ratio * mask).max().item()),
     }
     return total_loss, metrics
+
+
+def gspo_loss_torch(
+    logp_train,
+    logp_rollout,
+    advantages,
+    mask,
+    clip_eps: float = 0.1,
+):
+    """Differentiable Group Sequence Policy Optimization (GSPO) loss (Qwen3-MoE).
+
+    Computes sequence-level geometric-mean importance ratio:
+        s_i = exp((1 / |y_i|) * sum_t (logp_train_t - logp_rollout_t))
+    and applies PPO clipping at the sequence level:
+        L = -min(s_i * A_i, clip(s_i, 1 - eps, 1 + eps) * A_i)
+    """
+    import torch
+
+    tok_count = mask.sum().clamp(min=1.0)
+    log_ratio_seq = ((logp_train - logp_rollout) * mask).sum() / tok_count
+    s_i = torch.exp(log_ratio_seq.clamp(-20.0, 20.0))
+    s_clipped = torch.clamp(s_i, 1.0 - clip_eps, 1.0 + clip_eps)
+    adv_scalar = (advantages * mask).sum() / tok_count
+    surr1 = s_i * adv_scalar
+    surr2 = s_clipped * adv_scalar
+    pg_loss = -torch.minimum(surr1, surr2)
+
+    s_val = float(s_i.detach().item())
+    is_clipped = 1.0 if abs(s_val - 1.0) > clip_eps else 0.0
+    metrics = {
+        "pg_loss": float(pg_loss.detach().item()),
+        "kl_loss": 0.0,
+        "tis_clip_frac": is_clipped,
+        "mean_is_ratio": s_val,
+        "max_is_ratio": s_val,
+    }
+    return pg_loss, metrics

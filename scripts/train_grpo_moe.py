@@ -21,12 +21,13 @@ from bitwise_flashrl_moe.grpo import (
     compute_group_advantages,
     extract_boxed,
     grpo_tis_loss_torch,
+    gspo_loss_torch,
     math_reward,
     normalize_answer,
 )
 from bitwise_flashrl_moe.metrics import compute_expert_flip_rate, compute_logprob_mismatch
 
-FP8_MODES = ("fp8_no_tis", "fp8_tis", "fp8_rr", "bitwise_fp8")
+FP8_MODES = ("fp8_no_tis", "fp8_tis", "fp8_rr", "fp8_gspo", "bitwise_fp8")
 ATTN_FP8_SUFFIXES = ("self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate")
 
 
@@ -236,7 +237,8 @@ def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trai
                     del w13_eff, w2_eff
 
     llm.apply_model(_reload)
-    llm.reset_prefix_cache()
+    if getattr(llm.llm_engine.vllm_config.cache_config, "enable_prefix_caching", False):
+        llm.reset_prefix_cache()
     return time.perf_counter() - t0
 
 
@@ -245,7 +247,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", default="Qwen/Qwen3-30B-A3B")
     p.add_argument(
         "--mode",
-        choices=("bitwise", "bitwise_fp8", "fp8_no_tis", "fp8_tis", "fp8_rr"),
+        choices=("bitwise", "bitwise_fp8", "fp8_no_tis", "fp8_tis", "fp8_rr", "fp8_gspo"),
         default="bitwise",
     )
     p.add_argument("--prompts", type=Path, default=None, help="Optional local JSON prompts file.")
@@ -260,7 +262,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--router-lora-rank", type=int, default=8)
     p.add_argument("--expert-lora-rank", type=int, default=0)
     p.add_argument("--tis-clip", type=float, default=2.0)
-    p.add_argument("--loss-type", choices=("grpo", "dr_grpo"), default="grpo")
+    p.add_argument("--loss-type", choices=("grpo", "dr_grpo", "gspo"), default="grpo")
+    p.add_argument("--ppo-epochs", type=int, default=1)
+    p.add_argument("--gspo-clip-eps", type=float, default=0.1)
     p.add_argument("--format-bonus", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gpu-mem-util", type=float, default=0.85)
@@ -306,7 +310,8 @@ def main() -> None:
         seed=args.seed,
         gpu_memory_utilization=gpu_util,
         enable_sleep_mode=use_sleep_offload,
-        enable_return_routed_experts=True,
+        enable_prefix_caching=use_rr,
+        enable_return_routed_experts=use_rr,
     )
     if is_fp8:
         llm_kwargs["quantization"] = "fp8"
@@ -457,7 +462,6 @@ def main() -> None:
 
         train_t0 = time.perf_counter()
         trainer.train()
-        optimizer.zero_grad(set_to_none=True)
 
         all_roll_lps: list[float] = []
         all_train_lps: list[float] = []
@@ -468,8 +472,9 @@ def main() -> None:
         mean_ratio_accum = 0.0
         max_ratio = 0.0
         n_active = 0
+        use_gspo = (args.mode == "fp8_gspo") or (args.loss_type == "gspo")
 
-        def _process_packed_group(items: list[tuple[dict, float]], requires_grad: bool) -> None:
+        def _process_packed_group(items: list[tuple[dict, float]], requires_grad: bool, log_metrics: bool) -> None:
             nonlocal loss_accum, clip_frac_accum, mean_ratio_accum, max_ratio, n_active
             if not items:
                 return
@@ -494,9 +499,9 @@ def main() -> None:
                 packed_logits = trainer.forward_packed(
                     seq_tensors,
                     forced_routed_experts=forced_cat,
-                    capture_routing=True,
+                    capture_routing=log_metrics,
                 )
-                tr_routing = trainer.collect_captured_routing()
+                tr_routing = trainer.collect_captured_routing() if log_metrics else []
                 total_loss = None
                 offset = 0
                 for (traj, adv), st in zip(items, seq_tensors):
@@ -510,35 +515,45 @@ def main() -> None:
                     target = torch.tensor(gen_ids, dtype=torch.long, device="cuda")
                     train_lps = log_probs.gather(-1, target.unsqueeze(-1)).squeeze(-1)
 
-                    all_roll_lps.extend(traj["roll_lps"])
-                    all_train_lps.extend(train_lps.detach().cpu().tolist())
+                    if log_metrics:
+                        all_roll_lps.extend(traj["roll_lps"])
+                        all_train_lps.extend(train_lps.detach().cpu().tolist())
 
-                    re_arr = traj["routed_experts"]
-                    if re_arr is not None and getattr(re_arr, "ndim", 0) == 3 and tr_routing:
-                        n_lay = min(int(re_arr.shape[1]), len(tr_routing))
-                        gen_r, gen_t = [], []
-                        t_common = min(int(re_arr.shape[0]), sl)
-                        if t_common > len(prompt_ids):
-                            for lidx in range(n_lay):
-                                gen_r.extend(re_arr[len(prompt_ids) : t_common, lidx, :].tolist())
-                                gen_t.extend(tr_routing[lidx][offset + len(prompt_ids) : offset + t_common])
-                        if gen_r:
-                            fstats = compute_expert_flip_rate(gen_r, gen_t)
-                            flip_any.append(fstats.any_flip_frac)
-                            flip_mean.append(fstats.mean_experts_flipped)
+                        re_arr = traj["routed_experts"]
+                        if re_arr is not None and getattr(re_arr, "ndim", 0) == 3 and tr_routing:
+                            n_lay = min(int(re_arr.shape[1]), len(tr_routing))
+                            gen_r, gen_t = [], []
+                            t_common = min(int(re_arr.shape[0]), sl)
+                            if t_common > len(prompt_ids):
+                                for lidx in range(n_lay):
+                                    gen_r.extend(re_arr[len(prompt_ids) : t_common, lidx, :].tolist())
+                                    gen_t.extend(tr_routing[lidx][offset + len(prompt_ids) : offset + t_common])
+                            if gen_r:
+                                fstats = compute_expert_flip_rate(gen_r, gen_t)
+                                flip_any.append(fstats.any_flip_frac)
+                                flip_mean.append(fstats.mean_experts_flipped)
 
                     if requires_grad:
                         roll_t = torch.tensor(traj["roll_lps"], dtype=torch.float32, device="cuda")
                         adv_t = torch.full_like(train_lps, float(adv))
                         mask_t = torch.ones_like(train_lps)
-                        loss, m = grpo_tis_loss_torch(
-                            train_lps,
-                            roll_t,
-                            adv_t,
-                            mask_t,
-                            tis_clip=tis_clip,
-                            length_norm=(float(args.max_tokens) if args.loss_type == "dr_grpo" else None),
-                        )
+                        if use_gspo:
+                            loss, m = gspo_loss_torch(
+                                train_lps,
+                                roll_t,
+                                adv_t,
+                                mask_t,
+                                clip_eps=args.gspo_clip_eps,
+                            )
+                        else:
+                            loss, m = grpo_tis_loss_torch(
+                                train_lps,
+                                roll_t,
+                                adv_t,
+                                mask_t,
+                                tis_clip=tis_clip,
+                                length_norm=(float(args.max_tokens) if args.loss_type == "dr_grpo" else None),
+                            )
                         scaled = loss / max(len(trajectories), 1)
                         total_loss = scaled if total_loss is None else (total_loss + scaled)
                         loss_accum += m["pg_loss"]
@@ -568,21 +583,41 @@ def main() -> None:
             return chunks
 
         non_empty = [(t, a) for t, a in zip(trajectories, advantages) if t["gen_ids"]]
-        if args.pack_batch:
-            for chunk in _chunk_by_tokens([(t, a) for t, a in non_empty if a != 0.0]):
-                _process_packed_group(chunk, requires_grad=True)
-            for chunk in _chunk_by_tokens([(t, a) for t, a in non_empty if a == 0.0]):
-                _process_packed_group(chunk, requires_grad=False)
-        else:
-            for traj, adv in non_empty:
-                _process_packed_group([(traj, adv)], requires_grad=(adv != 0.0))
+        active_items = [(t, a) for t, a in non_empty if a != 0.0]
+        inactive_items = [(t, a) for t, a in non_empty if a == 0.0]
 
-        if n_active > 0:
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in trainer.parameters() if p.requires_grad],
-                max_norm=1.0,
-            )
-            optimizer.step()
+        for ppo_ep in range(max(args.ppo_epochs, 1)):
+            optimizer.zero_grad(set_to_none=True)
+            log_m = (ppo_ep == 0)
+            ep_active_before = n_active
+            if args.pack_batch:
+                for chunk in _chunk_by_tokens(active_items):
+                    _process_packed_group(chunk, requires_grad=True, log_metrics=log_m)
+                if log_m:
+                    for chunk in _chunk_by_tokens(inactive_items):
+                        _process_packed_group(chunk, requires_grad=False, log_metrics=True)
+            else:
+                for traj, adv in non_empty:
+                    if adv == 0.0 and not log_m:
+                        continue
+                    _process_packed_group([(traj, adv)], requires_grad=(adv != 0.0), log_metrics=log_m)
+
+            if n_active > ep_active_before:
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in trainer.parameters() if p.requires_grad],
+                    max_norm=1.0,
+                )
+                optimizer.step()
+                # bitwise_fp8 reads vLLM's FP8 weights directly in forward, so sync between mini-epochs.
+                if args.mode == "bitwise_fp8" and (ppo_ep + 1) < args.ppo_epochs:
+                    mid_weights = [
+                        (name, tensor.detach().contiguous().clone())
+                        for name, tensor in trainer.iter_vllm_merged_weights()
+                    ]
+                    sync_lora_to_vllm(llm, mid_weights, is_fp8=True, trainer=trainer)
+                    del mid_weights
+            else:
+                break
         optimizer.zero_grad(set_to_none=True)
         train_sec = time.perf_counter() - train_t0
 
