@@ -219,12 +219,13 @@ def _run_ppo_epochs(clip_fracs, adaptive=True, mode="bitwise_fp8"):
         torch=torch, time=time, train_t0=time.perf_counter(), should_stop_ppo_epochs=should_stop_ppo_epochs,
         llm=None, is_fp8=True, use_sleep_offload=False,
         args=SimpleNamespace(ppo_epochs=len(clip_fracs), adaptive_ppo_epochs=adaptive,
-                             max_clip_frac=0.25, target_kl=0.02, pack_batch=True, mode=mode),
+                             max_clip_frac=0.25, target_kl=0.02, pack_batch=True, pack_max_tokens=8192, mode=mode),
         optimizer=torch.optim.SGD([w], lr=1.0),
         trainer=SimpleNamespace(parameters=lambda: [w], iter_vllm_merged_weights=lambda: [("w", w)]),
         sync_lora_to_vllm=lambda *a, **k: syncs.append(1) or 0.5,
         active_items=[({}, 1.0)], inactive_items=[],
-        _chunk_by_tokens=lambda items: [items] if items else [],
+        _chunk_by_tokens=lambda items, max_toks: [items] if items else [],
+        _sample_device_used_gib=lambda: (0.0, 0.0), peak_device_used_gib=0.0,
         _process_packed_group=backward,
         n_active=0, clip_frac_accum=0.0, abs_log_ratio_accum=0.0,
         ppo_epochs_run=0, ppo_stop_reason=None, epoch_clip_fracs=[], epoch_abs_log_ratios=[],
@@ -262,3 +263,27 @@ def test_should_stop_ppo_epochs_before_optimizer_step():
     assert run([0.0, 0.0, 0.5]) == (2, 2, "clip_frac", [0.0, 0.0, 0.5], True)
     assert run([0.0, 0.0, 0.0])[:3] == (3, 2, None)
     assert run([0.5, 0.5, 0.5], adaptive=False)[:3] == (3, 2, None)
+
+
+def test_gib_conversion_and_unmeasured_flip_rate(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from train_grpo_moe import _mean_expert_flip_rate, _sample_device_used_gib
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (20 * 1024**3, 80 * 1024**3))
+    used, total = _sample_device_used_gib()
+    assert (used, total) == (60.0, 80.0)
+    assert used != pytest.approx(60 * 1024**3 / 1e9)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert _sample_device_used_gib() == (0.0, 0.0)
+
+    def mean_flip(*rates):
+        return _mean_expert_flip_rate([{"expert_flip_rate": {"any_flip_frac": r}} for r in rates])
+
+    assert mean_flip(None, None) is None
+    assert mean_flip() is None
+    assert mean_flip(None, 0.0) == 0.0
+    assert mean_flip(0.2, None, 0.4) == pytest.approx(0.3)

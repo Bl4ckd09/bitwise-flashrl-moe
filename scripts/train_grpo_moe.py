@@ -168,6 +168,23 @@ def _expert_flip_gen(re_arr, train_routing: list[list[list[int]]], prompt_len: i
     }
 
 
+def _mean_expert_flip_rate(step_records: list[dict]) -> float | None:
+    """Mean over measured steps; None when no step measured expert flips."""
+    rates = [r["expert_flip_rate"]["any_flip_frac"] for r in step_records]
+    measured = [x for x in rates if x is not None]
+    return sum(measured) / len(measured) if measured else None
+
+
+def _sample_device_used_gib() -> tuple[float, float]:
+    """Return device-wide (used, total) memory in GiB, including vLLM allocations."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0.0, 0.0
+    free, total = torch.cuda.mem_get_info()
+    return (total - free) / (1024**3), total / (1024**3)
+
+
 def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trainer=None) -> float:
     """Sync LoRA-merged BF16 attention/gate (and optional expert w13/w2) weights into vLLM."""
     import torch
@@ -329,8 +346,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--format-bonus", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gpu-mem-util", type=float, default=0.85)
+    p.add_argument("--max-model-len", type=int, default=0, help="vLLM max_model_len when > 0.")
     p.add_argument("--eval-samples", type=int, default=0)
     p.add_argument("--pack-batch", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--pack-max-tokens", type=int, default=8192)
+    p.add_argument(
+        "--audit-expert-flips",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Capture vLLM routed experts to measure expert flips without routing replay.",
+    )
     p.add_argument("--zero-copy", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--lm-head-chunk-size",
@@ -363,6 +388,7 @@ def main() -> None:
     tis_clip = mode_tis_clip(args.mode, args.tis_clip)
     is_fp8 = args.mode in FP8_MODES
     use_rr = args.mode == "fp8_rr"
+    use_route_capture = use_rr or args.audit_expert_flips
 
     import torch
     import torch.nn.functional as F
@@ -395,9 +421,11 @@ def main() -> None:
         seed=args.seed,
         gpu_memory_utilization=gpu_util,
         enable_sleep_mode=use_sleep_offload,
-        enable_prefix_caching=use_rr,
-        enable_return_routed_experts=use_rr,
+        enable_prefix_caching=use_route_capture,
+        enable_return_routed_experts=use_route_capture,
     )
+    if args.max_model_len > 0:
+        llm_kwargs["max_model_len"] = args.max_model_len
     if is_fp8:
         llm_kwargs["quantization"] = "fp8"
     if args.mode == "bitwise_fp8":
@@ -484,6 +512,8 @@ def main() -> None:
     vllm_asleep = use_sleep_offload
     trainer_on_gpu = True
     data_cursor = 0
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    _, device_total_gib = _sample_device_used_gib()
 
     for step in range(1, args.steps + 1):
         step_t0 = time.perf_counter()
@@ -586,6 +616,7 @@ def main() -> None:
             act_idx, _ = filter_active_prompt_groups(flat_r, group_size=args.group_size)
             dapo_groups_active = len(act_idx)
             kept_groups = groups
+        peak_device_used_gib = _sample_device_used_gib()[0]
 
         trajectories = []
         rewards: list[float] = []
@@ -787,16 +818,17 @@ def main() -> None:
             ep_clip_before = clip_frac_accum
             ep_abs_log_before = abs_log_ratio_accum
             if args.pack_batch:
-                for chunk in _chunk_by_tokens(active_items):
+                for chunk in _chunk_by_tokens(active_items, max_toks=args.pack_max_tokens):
                     _process_packed_group(chunk, requires_grad=True, log_metrics=log_m)
                 if log_m:
-                    for chunk in _chunk_by_tokens(inactive_items):
+                    for chunk in _chunk_by_tokens(inactive_items, max_toks=args.pack_max_tokens):
                         _process_packed_group(chunk, requires_grad=False, log_metrics=True)
             else:
                 for traj, adv in non_empty:
                     if adv == 0.0 and not log_m:
                         continue
                     _process_packed_group([(traj, adv)], requires_grad=(adv != 0.0), log_metrics=log_m)
+            peak_device_used_gib = max(peak_device_used_gib, _sample_device_used_gib()[0])
 
             ep_count = n_active - ep_active_before
             if ep_count > 0:
@@ -851,6 +883,7 @@ def main() -> None:
             vllm_asleep = False
         sync_skipped: bool = not weights_dirty
         sync_sec = 0.0 if sync_skipped else sync_lora_to_vllm(llm, weights, is_fp8=is_fp8, trainer=trainer)
+        peak_device_used_gib = max(peak_device_used_gib, _sample_device_used_gib()[0])
         del weights
 
         if all_roll_lps:
@@ -863,6 +896,9 @@ def main() -> None:
             max_abs_diff = 0.0
             bitwise_exact_frac = 1.0
         peak_hbm_gb = torch.cuda.max_memory_allocated() / 1e9
+        peak_alloc_gib = torch.cuda.max_memory_allocated() / 1024**3
+        peak_reserved_gib = torch.cuda.max_memory_reserved() / 1024**3
+        step_flip_rate = (sum(flip_any) / len(flip_any)) if flip_any else None
         accepted_gen_tokens = sum(len(t["gen_ids"]) for t in trajectories)
         step_sec = time.perf_counter() - step_t0
         rec = {
@@ -878,6 +914,11 @@ def main() -> None:
             "accepted_gen_tokens": accepted_gen_tokens,
             "accepted_train_tok_per_sec": accepted_gen_tokens / max(step_sec, 1e-6),
             "peak_hbm_gb": peak_hbm_gb,
+            "peak_alloc_gib": peak_alloc_gib,
+            "peak_reserved_gib": peak_reserved_gib,
+            "peak_device_used_gib": peak_device_used_gib,
+            "device_total_gib": device_total_gib,
+            "gpu_name": gpu_name,
             "dapo_groups_generated": dapo_groups_generated,
             "dapo_groups_active": dapo_groups_active,
             "dapo_groups_kept": dapo_groups_kept,
@@ -888,7 +929,7 @@ def main() -> None:
             "max_abs_diff": max_abs_diff,
             "bitwise_exact_frac": bitwise_exact_frac,
             "expert_flip_rate": {
-                "any_flip_frac": (sum(flip_any) / len(flip_any)) if flip_any else None,
+                "any_flip_frac": step_flip_rate,
                 "mean_experts_flipped": (sum(flip_mean) / len(flip_mean)) if flip_mean else None,
                 "num_layers": num_layers,
             },
@@ -909,7 +950,9 @@ def main() -> None:
             f"boxed={rec['boxed_frac']:.3f} tok/s={rec['rollout_tok_per_sec']:.1f} "
             f"kl_k3={kl_k3:.2e} ep={ppo_epochs_run}/{args.ppo_epochs}({ppo_stop_reason or 'full'}) "
             f"act={dapo_groups_active}/{dapo_groups_generated} "
-            f"hbm={peak_hbm_gb:.1f}GB sync={sync_sec:.2f}s",
+            f"flip={'n/a' if step_flip_rate is None else f'{step_flip_rate:.4f}'} "
+            f"hbm={peak_hbm_gb:.1f}GB alloc={peak_alloc_gib:.1f}GiB dev={peak_device_used_gib:.1f}GiB "
+            f"sync={sync_sec:.2f}s",
             flush=True,
         )
 
@@ -953,6 +996,11 @@ def main() -> None:
             sum(r["dapo_underfilled"] for r in step_records) / max(len(step_records), 1)
         ),
         "max_peak_hbm_gb": max((r["peak_hbm_gb"] for r in step_records), default=0.0),
+        "gpu_name": gpu_name,
+        "device_total_gib": device_total_gib,
+        "max_peak_alloc_gib": max((r["peak_alloc_gib"] for r in step_records), default=0.0),
+        "max_peak_reserved_gib": max((r["peak_reserved_gib"] for r in step_records), default=0.0),
+        "max_peak_device_used_gib": max((r["peak_device_used_gib"] for r in step_records), default=0.0),
         "mean_dapo_zero_var_frac": (
             sum(r["dapo_zero_var_frac"] for r in step_records) / max(len(step_records), 1)
         ),
@@ -966,17 +1014,7 @@ def main() -> None:
         "max_abs_diff": max((r["max_abs_diff"] for r in step_records), default=0.0),
         "mean_sync_sec": sum(r["sync_sec"] for r in step_records) / max(len(step_records), 1),
         "mean_reward": sum(r["mean_reward"] for r in step_records) / max(len(step_records), 1),
-        "mean_expert_flip_rate": (
-            sum(
-                r["expert_flip_rate"]["any_flip_frac"]
-                for r in step_records
-                if r["expert_flip_rate"]["any_flip_frac"] is not None
-            )
-            / max(
-                sum(1 for r in step_records if r["expert_flip_rate"]["any_flip_frac"] is not None),
-                1,
-            )
-        ),
+        "mean_expert_flip_rate": _mean_expert_flip_rate(step_records),
         "eval_before": eval_before,
         "eval_after": eval_after,
         "steps_log": step_records,
