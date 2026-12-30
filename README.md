@@ -17,6 +17,7 @@ This repo ports the dense [bitwise-flashrl](https://github.com/Bl4ckd09/bitwise-
 9. **H200 Amdahl profiling ruled out custom FP8 backward kernels and unlocked a 3.46x rollout speedup plus 11.0 GiB lower peak HBM.** Profiling `bitwise_fp8` on 1x H200 showed MoE FP8-to-BF16 dequant is only 1.6% of 1-epoch E2E (4.7% of 4-epoch GSPO), while BS=8 rollout took 63.1% to 87.3% and unchunked `lm_head` + `log_softmax` added 17.4 GiB of peak HBM. Raising rollout batch size to 48 sequences with DAPO zero-variance filtering (`41.3%` filtered) and 1024-token chunked `lm_head` lifted rollout throughput from `776.5` to `2,690.5 tok/s` (`3,335 tok/s` peak), cut peak HBM from `54.2` to `43.2 GiB`, preserved exact `kl_k3 = 0.0`, and reached `74.0%` fair BF16 MATH-500 (`111/150`) in 10 steps (`s42`).
 10. **Direct low-rank FP8 expert LoRA (`dA/dB` without dense `dW`) unlocked all 6,144 experts (`315M` params) inside zero-copy `bitwise_fp8` at `45.8 GiB` peak HBM (fits on 1x 80 GB H100), hitting `76.7%` fair BF16 MATH-500 (`115/150`) in 10 steps with exact `kl_k3 = 0.0`.** Adding pre-step adaptive GSPO epoch early-stopping (`target_kl=0.004`, `lr=5e-5`) cut optimizer epochs by 20% (`3.2/4`) and E2E wall time by 9.1% (`14.0` vs `15.4 min`, `3,137.3 tok/s` mean rollout) while holding `74.7%` (`112/150`).
 11. **Hard external BF16 eval (`AIME24`, `AIME25`, `AMC23`, `OlympiadBench`, `n=200`, 0 overlap with MATH-500 train) confirms gains survive 4x longer budgets (`8,192` tokens).** Base `Qwen3-30B-A3B` still truncates `99.5%` of chains at `8,192` tokens (`19.5%`, `39/200`), whereas our 2048-token RL checkpoints reach `33.0%` (`66/200`, `exp8_direct_fp8_gspo`, `72.5%` on AMC23) and `31.5%` (`63/200`, `exp0_bitwise_fp8_gspo`, `30.0%` on AIME25, `6.5%` truncation, 3.6x shorter chains) vs `30.5%` (`61/200`) for `exp0_std_fp8_gspo`.
+12. **Fast 6,144-expert FP8 sync, single-draw DAPO, and real 80 GB H100 portability verified end to end.** Opt-in GPU-base FP8 sync (`0.28s`, 13.3x faster than `3.71s`) plus single-draw 16-prompt DAPO (`BS=64`, `max_resample_rounds=0`) lifted H200 rollout throughput to `4,297.4 tok/s` (5.53x over BS=8) and cut 10-step E2E wall time by 25.3% (`11.5 min` vs `15.4 min`). On a real `NVIDIA H100 80GB HBM3`, pinned double-buffered CPU-base FP8 sync hit `0.32s` (11.6x faster, 0 extra GPU VRAM) and completed 10 live 4-epoch GSPO steps with all 6,144 experts unfrozen (`exp=8`) at `42.07 GiB` alloc / `64.45 GiB` reserved / `78.42 GiB` device-wide peak, `kl_k3 = 0.0`, and measured `0.0%` 48-layer expert flips.
 
 ## Phase 1 Static Mismatch, Batch Invariance, and 48-Layer Routing Flips
 
@@ -208,6 +209,21 @@ To test whether 2048-token RL gains transfer beyond MATH-500 and survive 4x long
 
 Even with an `8,192`-token budget, Base `Qwen3-30B-A3B` still truncates `98-100%` of chains. The 2048-token RL checkpoints cut `8,192`-token truncation to `6.5%` (`exp0_bitwise_fp8_gspo`) and `21.5%` (`exp8_direct_fp8_gspo`), adding `+24` to `+27` net solved problems while using `2.1x` to `3.6x` fewer tokens. This evaluation uses single-seed (`s42`) checkpoints, so per-benchmark differences between trained models should be read as directional.
 
+## Fast 6,144-Expert FP8 Sync, Single-Draw DAPO, and 80 GB H100 Proof
+
+Two systems optimizations removed the remaining sync and DAPO top-up overheads on 6,144-expert `bitwise_fp8`:
+
+- **FP8 sync**: `--gpu-base-fp8-experts` keeps immutable FP8 base snapshots on H200 GPU (`0.28s/sync`, 13.3x faster than `3.71s`), while the zero-extra-VRAM CPU path uses pinned host memory + double-buffered async CUDA stream H2D (`0.32s/sync`, 11.6x faster). Tracking `weights_dirty` skips redundant post-loop syncs when an adaptive epoch rejects pre-step.
+- **Single-draw DAPO**: `--dapo-oversample-prompts 16 --dapo-max-resample-rounds 0` draws 64 sequences in one vLLM call, eliminating slow 2-4 prompt top-up retries and lifting rollout speed to `4,297.4 tok/s` (5.53x over BS=8).
+
+| Hardware / Config (`bitwise_fp8` + GSPO, `exp=8`, 10 steps, `2048` tok) | Rollout tok/s | Sync s | Peak Memory (`alloc` / `dev`) | `kl_k3` / Flips | Wall Time |
+|---|---:|---:|---|---|---:|
+| H200 CPU-base + BS=48 DAPO + fixed 4 ep (`76.7%` MATH-500) | 2,759.8 | 3.71s | 45.8 GB / n/a | 0.0 / unmeasured | 15.4 min |
+| H200 GPU-base + BS=64 single-draw DAPO + adaptive (`68.7%`, 27 upd) | 4,297.4 | 0.14s (0.28s full) | 74.7 GB / n/a | 0.0 / unmeasured | 11.5 min (-25.3%) |
+| **H100 80GB pinned double-buf + BS=16 + fixed 4 ep + flip audit** | **1,291.5** | **0.32s** | **42.07 GiB / 78.42 GiB** | **0.0 / 0.0% (measured)** | **9.5 min** |
+
+On the real `NVIDIA H100 80GB HBM3` (`79.19 GiB` total, `--max-model-len 8192 --gpu-mem-util 0.58 --pack-max-tokens 4096 --audit-expert-flips`), `Qwen3-30B-A3B` with all 6,144 experts unfrozen ran 10 live 4-epoch GSPO steps with zero OOMs, `64.45 GiB` peak reserved memory, `0.0` `kl_k3`, and `0.0%` measured 48-layer expert flips on every step.
+
 ## Reproducing
 
 Run CPU unit tests locally:
@@ -239,8 +255,13 @@ modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --loss-type gsp
   --ppo-epochs 4 --lr 5e-5 --seed 42 --steps 40 --max-tokens 2048 --eval-samples 0
 modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --loss-type gspo \
   --ppo-epochs 4 --lr 5e-5 --seed 42 --steps 10 --prompts-per-step 8 --group-size 4 \
+  --expert-lora-rank 8 --gpu-base-fp8-experts --max-tokens 2048 --lm-head-chunk-size 1024 \
+  --dapo-dynamic-sampling --dapo-oversample-prompts 16 --dapo-max-resample-rounds 0 \
+  --adaptive-ppo-epochs --target-kl 0.004 --eval-samples 0
+modal-pick run modal_app.py --gpu h100 --train-grpo --grpo-mode bitwise_fp8 --loss-type gspo \
+  --ppo-epochs 4 --lr 5e-5 --seed 42 --steps 10 --prompts-per-step 4 --group-size 4 \
   --expert-lora-rank 8 --max-tokens 2048 --lm-head-chunk-size 1024 \
-  --dapo-dynamic-sampling --adaptive-ppo-epochs --target-kl 0.004 --eval-samples 0
+  --max-model-len 8192 --gpu-mem-util 0.58 --pack-max-tokens 4096 --audit-expert-flips --eval-samples 0
 modal-pick run modal_app.py --eval-bf16 --eval-samples 150 --max-tokens 2048
 modal-pick run modal_app.py --eval-bf16 --eval-datasets aime24,aime25,amc23,olympiadbench \
   --eval-max-tokens-list 2048,4096,8192 --eval-samples 100 --ckpt-dir /data/checkpoints_hard_eval

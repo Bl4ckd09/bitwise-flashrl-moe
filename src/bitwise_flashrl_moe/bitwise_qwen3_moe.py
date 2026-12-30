@@ -1113,6 +1113,7 @@ class BitwiseQwen3MoELayer(nn.Module):
         router_lora_rank: int = 0,
         expert_lora_rank: int = 0,
         expert_lora_alpha: float | None = None,
+        gpu_base_fp8_experts: bool = False,
     ) -> "BitwiseQwen3MoELayer":
         """Zero-copy constructor aliasing vLLM's GPU BF16 or FP8 norm and 128-expert buffers."""
         self = cls.__new__(cls)
@@ -1174,6 +1175,7 @@ class BitwiseQwen3MoELayer(nn.Module):
         exp_alpha = float(expert_lora_alpha) if expert_lora_alpha is not None else float(2 * max(expert_lora_rank, 1))
         self.expert_lora_scale = exp_alpha / float(expert_lora_rank) if expert_lora_rank > 0 else 0.0
         self.__dict__["_base_fp8_experts_cpu"] = None
+        self.__dict__["_base_fp8_experts_gpu"] = None
         if self.expert_lora_rank > 0:
             if not self.is_fp8:
                 raise ValueError("from_vllm_layer with expert_lora_rank > 0 requires FP8 vLLM experts.")
@@ -1194,13 +1196,26 @@ class BitwiseQwen3MoELayer(nn.Module):
             )
             nn.init.kaiming_uniform_(self.expert_lora_A13, a=math.sqrt(5))
             nn.init.kaiming_uniform_(self.expert_lora_A2, a=math.sqrt(5))
-            # Keep immutable base FP8 expert weights in CPU RAM (0 extra GPU VRAM) for live re-quant sync.
-            self.__dict__["_base_fp8_experts_cpu"] = {
-                "w13": routed.w13_weight.detach().to("cpu", copy=True).contiguous(),
-                "w13_scale": routed.w13_weight_scale.detach().to("cpu", copy=True).contiguous(),
-                "w2": routed.w2_weight.detach().to("cpu", copy=True).contiguous(),
-                "w2_scale": routed.w2_weight_scale.detach().to("cpu", copy=True).contiguous(),
+            # Keep immutable base FP8 expert weights for live re-quant sync: on GPU (no host round-trip)
+            # or in pinned CPU RAM (0 extra GPU VRAM, async H2D prefetch).
+            base_src = {
+                "w13": routed.w13_weight,
+                "w13_scale": routed.w13_weight_scale,
+                "w2": routed.w2_weight,
+                "w2_scale": routed.w2_weight_scale,
             }
+            base_dev = dev if gpu_base_fp8_experts else "cpu"
+            base = {
+                k: v.detach().to(base_dev, copy=True, memory_format=torch.contiguous_format)
+                for k, v in base_src.items()
+            }
+            if gpu_base_fp8_experts:
+                self.__dict__["_base_fp8_experts_gpu"] = base
+            else:
+                if torch.cuda.is_available():
+                    for k in base:
+                        base[k] = base[k].pin_memory()
+                self.__dict__["_base_fp8_experts_cpu"] = base
         else:
             self.expert_lora_A13 = None
             self.expert_lora_B13 = None
@@ -1413,6 +1428,7 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
         expert_lora_rank: int = 0,
         expert_lora_alpha: float | None = None,
         max_position: int = 40960,
+        gpu_base_fp8_experts: bool = False,
     ) -> "BitwiseQwen3MoEForCausalLM":
         """Zero-copy constructor directly sharing vLLM's BF16 GPU weights (no HF reload, no CPU offload)."""
         self = cls.__new__(cls)
@@ -1452,6 +1468,7 @@ class BitwiseQwen3MoEForCausalLM(nn.Module):
                     router_lora_rank=router_lora_rank,
                     expert_lora_rank=expert_lora_rank,
                     expert_lora_alpha=expert_lora_alpha,
+                    gpu_base_fp8_experts=gpu_base_fp8_experts,
                 )
                 for layer in vllm_model.model.layers
             ]

@@ -151,15 +151,7 @@ def run_verify_bitwise(
     return json.loads(out_path.read_text())
 
 
-@app.function(
-    image=image,
-    gpu="H200",
-    memory=196608,
-    volumes={"/data": DATA_VOL},
-    timeout=7200,
-    retries=0,
-)
-def run_grpo_moe(
+def _run_grpo_moe_impl(
     model: str = "Qwen/Qwen3-30B-A3B",
     mode: str = "bitwise",
     steps: int = 3,
@@ -179,12 +171,18 @@ def run_grpo_moe(
     lora_rank: int = 32,
     router_lora_rank: int = 8,
     expert_lora_rank: int = 0,
+    gpu_base_fp8_experts: bool = False,
     lm_head_chunk_size: int = 1024,
     dapo_dynamic_sampling: bool = False,
     dapo_oversample_factor: float = 1.5,
+    dapo_oversample_prompts: int = 0,
     dapo_max_resample_rounds: int = 1,
     prompts_file: str = "",
     ckpt_dir: str = "/data/checkpoints",
+    gpu_mem_util: float = 0.85,
+    max_model_len: int = 0,
+    pack_max_tokens: int = 8192,
+    audit_expert_flips: bool = False,
 ) -> dict:
     slug = model.rstrip("/").split("/")[-1].lower()
     out_dir = Path("/data/results")
@@ -231,13 +229,25 @@ def run_grpo_moe(
         str(lm_head_chunk_size),
         "--dapo-oversample-factor",
         str(dapo_oversample_factor),
+        "--dapo-oversample-prompts",
+        str(dapo_oversample_prompts),
         "--dapo-max-resample-rounds",
         str(dapo_max_resample_rounds),
+        "--gpu-mem-util",
+        str(gpu_mem_util),
+        "--pack-max-tokens",
+        str(pack_max_tokens),
         "--out-dir",
         str(out_dir),
         "--save-lora-path",
         f"{ckpt_dir}/{slug}_{mode}_s{seed}.pt",
     ]
+    if max_model_len > 0:
+        cmd.extend(["--max-model-len", str(max_model_len)])
+    if audit_expert_flips:
+        cmd.append("--audit-expert-flips")
+    if gpu_base_fp8_experts:
+        cmd.append("--gpu-base-fp8-experts")
     if dapo_dynamic_sampling:
         cmd.append("--dapo-dynamic-sampling")
     if adaptive_ppo_epochs:
@@ -252,6 +262,94 @@ def run_grpo_moe(
     DATA_VOL.commit()
     summary_path = out_dir / f"grpo_moe_{slug}_{mode}_s{seed}_summary.json"
     return json.loads(summary_path.read_text())
+
+
+@app.function(
+    image=image,
+    gpu="H200",
+    memory=196608,
+    volumes={"/data": DATA_VOL},
+    timeout=7200,
+    retries=0,
+)
+def run_grpo_moe(
+    model: str = "Qwen/Qwen3-30B-A3B",
+    mode: str = "bitwise",
+    steps: int = 3,
+    max_tokens: int = 256,
+    eval_samples: int = 0,
+    group_size: int = 4,
+    prompts_per_step: int = 2,
+    tis_clip: float = 2.0,
+    loss_type: str = "grpo",
+    ppo_epochs: int = 1,
+    gspo_clip_eps: float = 0.1,
+    adaptive_ppo_epochs: bool = False,
+    max_clip_frac: float = 0.25,
+    target_kl: float = 0.02,
+    lr: float = 2e-5,
+    seed: int = 42,
+    lora_rank: int = 32,
+    router_lora_rank: int = 8,
+    expert_lora_rank: int = 0,
+    gpu_base_fp8_experts: bool = False,
+    lm_head_chunk_size: int = 1024,
+    dapo_dynamic_sampling: bool = False,
+    dapo_oversample_factor: float = 1.5,
+    dapo_oversample_prompts: int = 0,
+    dapo_max_resample_rounds: int = 1,
+    prompts_file: str = "",
+    ckpt_dir: str = "/data/checkpoints",
+    gpu_mem_util: float = 0.85,
+    max_model_len: int = 0,
+    pack_max_tokens: int = 8192,
+    audit_expert_flips: bool = False,
+) -> dict:
+    return _run_grpo_moe_impl(**locals())
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    memory=196608,
+    volumes={"/data": DATA_VOL},
+    timeout=3600,
+    retries=0,
+)
+def run_grpo_moe_h100(
+    model: str = "Qwen/Qwen3-30B-A3B",
+    mode: str = "bitwise",
+    steps: int = 3,
+    max_tokens: int = 256,
+    eval_samples: int = 0,
+    group_size: int = 4,
+    prompts_per_step: int = 2,
+    tis_clip: float = 2.0,
+    loss_type: str = "grpo",
+    ppo_epochs: int = 1,
+    gspo_clip_eps: float = 0.1,
+    adaptive_ppo_epochs: bool = False,
+    max_clip_frac: float = 0.25,
+    target_kl: float = 0.02,
+    lr: float = 2e-5,
+    seed: int = 42,
+    lora_rank: int = 32,
+    router_lora_rank: int = 8,
+    expert_lora_rank: int = 0,
+    gpu_base_fp8_experts: bool = False,
+    lm_head_chunk_size: int = 1024,
+    dapo_dynamic_sampling: bool = False,
+    dapo_oversample_factor: float = 1.5,
+    dapo_oversample_prompts: int = 0,
+    dapo_max_resample_rounds: int = 1,
+    prompts_file: str = "",
+    ckpt_dir: str = "/data/checkpoints",
+    gpu_mem_util: float = 0.85,
+    max_model_len: int = 0,
+    pack_max_tokens: int = 8192,
+    audit_expert_flips: bool = False,
+) -> dict:
+    return _run_grpo_moe_impl(**locals())
 
 
 @app.function(
@@ -413,9 +511,11 @@ def main(
     lora_rank: int = 32,
     router_lora_rank: int = 8,
     expert_lora_rank: int = 0,
+    gpu_base_fp8_experts: bool = False,
     lm_head_chunk_size: int = 1024,
     dapo_dynamic_sampling: bool = False,
     dapo_oversample_factor: float = 1.5,
+    dapo_oversample_prompts: int = 0,
     dapo_max_resample_rounds: int = 1,
     prompts_file: str = "",
     ckpt_dir: str = "/data/checkpoints",
@@ -429,6 +529,11 @@ def main(
     profile_fp8_step: bool = False,
     verify_direct_fp8_lora: bool = False,
     out_tag: str = "",
+    gpu: str = "h200",
+    gpu_mem_util: float = 0.85,
+    max_model_len: int = 0,
+    pack_max_tokens: int = 8192,
+    audit_expert_flips: bool = False,
 ) -> None:
     if inspect_sources:
         print(inspect_moe_sources.remote())
@@ -474,7 +579,8 @@ def main(
         remote_prompts = prompts_file
         if prompts_file and Path(prompts_file).name == "prompts_math.json":
             remote_prompts = "/app/prompts_math.json"
-        report = run_grpo_moe.remote(
+        run_remote = run_grpo_moe_h100.remote if gpu.lower() == "h100" else run_grpo_moe.remote
+        report = run_remote(
             model=model,
             mode=grpo_mode,
             steps=steps,
@@ -494,12 +600,18 @@ def main(
             lora_rank=lora_rank,
             router_lora_rank=router_lora_rank,
             expert_lora_rank=expert_lora_rank,
+            gpu_base_fp8_experts=gpu_base_fp8_experts,
             lm_head_chunk_size=lm_head_chunk_size,
             dapo_dynamic_sampling=dapo_dynamic_sampling,
             dapo_oversample_factor=dapo_oversample_factor,
+            dapo_oversample_prompts=dapo_oversample_prompts,
             dapo_max_resample_rounds=dapo_max_resample_rounds,
             prompts_file=remote_prompts,
             ckpt_dir=ckpt_dir,
+            gpu_mem_util=gpu_mem_util,
+            max_model_len=max_model_len,
+            pack_max_tokens=pack_max_tokens,
+            audit_expert_flips=audit_expert_flips,
         )
         slug = model.rstrip("/").split("/")[-1].lower()
         tag_sfx = f"_{out_tag}" if out_tag else (f"_exp{expert_lora_rank}" if expert_lora_rank > 0 else "")

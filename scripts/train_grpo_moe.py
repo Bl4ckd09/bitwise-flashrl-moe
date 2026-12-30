@@ -168,6 +168,23 @@ def _expert_flip_gen(re_arr, train_routing: list[list[list[int]]], prompt_len: i
     }
 
 
+def _mean_expert_flip_rate(step_records: list[dict]) -> float | None:
+    """Mean over measured steps; None when no step measured expert flips."""
+    rates = [r["expert_flip_rate"]["any_flip_frac"] for r in step_records]
+    measured = [x for x in rates if x is not None]
+    return sum(measured) / len(measured) if measured else None
+
+
+def _sample_device_used_gib() -> tuple[float, float]:
+    """Return device-wide (used, total) memory in GiB, including vLLM allocations."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0.0, 0.0
+    free, total = torch.cuda.mem_get_info()
+    return (total - free) / (1024**3), total / (1024**3)
+
+
 def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trainer=None) -> float:
     """Sync LoRA-merged BF16 attention/gate (and optional expert w13/w2) weights into vLLM."""
     import torch
@@ -208,24 +225,48 @@ def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trai
         if trainer is not None and getattr(trainer, "expert_lora_rank", 0) > 0:
             fp8_max = torch.finfo(torch.float8_e4m3fn).max
             with torch.no_grad():
+                # Double-buffered H2D prefetch of CPU-resident base experts on a side stream.
+                copy_stream = None
+                slots: tuple[dict, dict] = ({}, {})
+                slot_free = [None, None]
+
+                def _prefetch(idx, dev):
+                    s = idx % 2
+                    with torch.cuda.stream(copy_stream):
+                        if slot_free[s] is not None:
+                            copy_stream.wait_event(slot_free[s])
+                        for k, v in trainer.layers[idx].__dict__["_base_fp8_experts_cpu"].items():
+                            if k not in slots[s]:
+                                slots[s][k] = torch.empty_like(v, device=dev)
+                            slots[s][k].copy_(v, non_blocking=True)
+
                 for i, t_layer in enumerate(trainer.layers):
                     routed = vllm_model.model.layers[i].mlp.experts.routed_experts
                     dev = routed.w13_weight.device
                     scale_l = t_layer.expert_lora_scale
-                    base_cpu = t_layer.__dict__.get("_base_fp8_experts_cpu")
-                    if base_cpu is not None:
-                        w13_q = base_cpu["w13"].to(dev, non_blocking=True)
-                        w13_s = base_cpu["w13_scale"].to(dev, non_blocking=True)
+                    base = t_layer.__dict__.get("_base_fp8_experts_gpu")
+                    if base is None:
+                        base = t_layer.__dict__.get("_base_fp8_experts_cpu")
+                        if base is not None and dev.type == "cuda":
+                            if copy_stream is None:
+                                copy_stream = torch.cuda.Stream(device=dev)
+                                _prefetch(i, dev)
+                            base = slots[i % 2]
+                            torch.cuda.current_stream(dev).wait_stream(copy_stream)
+                            if i + 1 < len(trainer.layers):
+                                _prefetch(i + 1, dev)
+                    if base is not None:
+                        w13_s = base["w13_scale"]
                         if w13_s.ndim == 1:
                             w13_s = w13_s.view(-1, 1, 1)
-                        w13_base = w13_q.to(torch.bfloat16) * w13_s.to(torch.bfloat16)
-                        del w13_q, w13_s
-                        w2_q = base_cpu["w2"].to(dev, non_blocking=True)
-                        w2_s = base_cpu["w2_scale"].to(dev, non_blocking=True)
+                        w13_base = base["w13"].to(torch.bfloat16) * w13_s.to(torch.bfloat16)
+                        w2_s = base["w2_scale"]
                         if w2_s.ndim == 1:
                             w2_s = w2_s.view(-1, 1, 1)
-                        w2_base = w2_q.to(torch.bfloat16) * w2_s.to(torch.bfloat16)
-                        del w2_q, w2_s
+                        w2_base = base["w2"].to(torch.bfloat16) * w2_s.to(torch.bfloat16)
+                        del w13_s, w2_s
+                        if copy_stream is not None:
+                            slot_free[i % 2] = torch.cuda.current_stream(dev).record_event()
                     else:
                         w13_base = t_layer.w13.to(dev, non_blocking=True)
                         w2_base = t_layer.w2.to(dev, non_blocking=True)
@@ -255,6 +296,9 @@ def sync_lora_to_vllm(llm, weights: list[tuple[str, object]], is_fp8: bool, trai
                         routed.w13_weight.data.copy_(w13_eff)
                         routed.w2_weight.data.copy_(w2_eff)
                     del w13_eff, w2_eff
+                if copy_stream is not None:
+                    # Slots were allocated on copy_stream; keep them until compute has read them.
+                    copy_stream.wait_stream(torch.cuda.current_stream(dev))
 
     llm.apply_model(_reload)
     if getattr(llm.llm_engine.vllm_config.cache_config, "enable_prefix_caching", False):
@@ -281,6 +325,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lora-alpha", type=int, default=64)
     p.add_argument("--router-lora-rank", type=int, default=8)
     p.add_argument("--expert-lora-rank", type=int, default=0)
+    p.add_argument(
+        "--gpu-base-fp8-experts",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Keep immutable FP8 expert base snapshots on GPU (~27 GiB extra on H200) for zero host round-trip sync.",
+    )
     p.add_argument("--tis-clip", type=float, default=2.0)
     p.add_argument("--loss-type", choices=("grpo", "dr_grpo", "gspo", "ppo"), default="grpo")
     p.add_argument("--ppo-epochs", type=int, default=1)
@@ -296,8 +346,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--format-bonus", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gpu-mem-util", type=float, default=0.85)
+    p.add_argument("--max-model-len", type=int, default=0, help="vLLM max_model_len when > 0.")
     p.add_argument("--eval-samples", type=int, default=0)
     p.add_argument("--pack-batch", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--pack-max-tokens", type=int, default=8192)
+    p.add_argument(
+        "--audit-expert-flips",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Capture vLLM routed experts to measure expert flips without routing replay.",
+    )
     p.add_argument("--zero-copy", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--lm-head-chunk-size",
@@ -312,6 +370,12 @@ def parse_args() -> argparse.Namespace:
         help="Oversample prompts and filter zero-variance groups (DAPO dynamic sampling).",
     )
     p.add_argument("--dapo-oversample-factor", type=float, default=1.5)
+    p.add_argument(
+        "--dapo-oversample-prompts",
+        type=int,
+        default=0,
+        help="Exact single-shot prompt draw count for DAPO when > 0 (overrides --dapo-oversample-factor).",
+    )
     p.add_argument("--dapo-max-resample-rounds", type=int, default=1)
     p.add_argument("--out-dir", type=Path, default=Path("results"))
     p.add_argument("--save-lora-path", type=Path, default=None)
@@ -324,6 +388,7 @@ def main() -> None:
     tis_clip = mode_tis_clip(args.mode, args.tis_clip)
     is_fp8 = args.mode in FP8_MODES
     use_rr = args.mode == "fp8_rr"
+    use_route_capture = use_rr or args.audit_expert_flips
 
     import torch
     import torch.nn.functional as F
@@ -343,7 +408,8 @@ def main() -> None:
     use_sleep_offload = not (use_zero_copy or use_coresident_fp8)
 
     if use_zero_copy:
-        gpu_util = min(args.gpu_mem_util, 0.72)
+        gpu_cap = 0.50 if (args.gpu_base_fp8_experts and args.expert_lora_rank > 0) else 0.72
+        gpu_util = min(args.gpu_mem_util, gpu_cap)
     elif use_coresident_fp8:
         gpu_util = min(args.gpu_mem_util, 0.34)
     else:
@@ -355,9 +421,11 @@ def main() -> None:
         seed=args.seed,
         gpu_memory_utilization=gpu_util,
         enable_sleep_mode=use_sleep_offload,
-        enable_prefix_caching=use_rr,
-        enable_return_routed_experts=use_rr,
+        enable_prefix_caching=use_route_capture,
+        enable_return_routed_experts=use_route_capture,
     )
+    if args.max_model_len > 0:
+        llm_kwargs["max_model_len"] = args.max_model_len
     if is_fp8:
         llm_kwargs["quantization"] = "fp8"
     if args.mode == "bitwise_fp8":
@@ -392,6 +460,7 @@ def main() -> None:
                 lora_alpha=float(args.lora_alpha),
                 router_lora_rank=args.router_lora_rank,
                 expert_lora_rank=args.expert_lora_rank,
+                gpu_base_fp8_experts=args.gpu_base_fp8_experts,
             )
 
         llm.apply_model(_build_zero_copy)
@@ -443,6 +512,8 @@ def main() -> None:
     vllm_asleep = use_sleep_offload
     trainer_on_gpu = True
     data_cursor = 0
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    _, device_total_gib = _sample_device_used_gib()
 
     for step in range(1, args.steps + 1):
         step_t0 = time.perf_counter()
@@ -506,10 +577,13 @@ def main() -> None:
         dapo_groups_generated = 0
         dapo_groups_active = 0
         dapo_resample_rounds = 0
+        target_active = max(args.prompts_per_step, 1)
 
         if args.dapo_dynamic_sampling:
-            target_active = max(args.prompts_per_step, 1)
-            init_prompts = max(target_active, int(round(target_active * max(args.dapo_oversample_factor, 1.0))))
+            if args.dapo_oversample_prompts > 0:
+                init_prompts = max(target_active, args.dapo_oversample_prompts)
+            else:
+                init_prompts = max(target_active, int(round(target_active * max(args.dapo_oversample_factor, 1.0))))
             active_groups: list[tuple[list[dict], list[float], int]] = []
             last_groups: list[tuple[list[dict], list[float], int]] = []
             max_rounds = max(args.dapo_max_resample_rounds, 0)
@@ -542,6 +616,7 @@ def main() -> None:
             act_idx, _ = filter_active_prompt_groups(flat_r, group_size=args.group_size)
             dapo_groups_active = len(act_idx)
             kept_groups = groups
+        peak_device_used_gib = _sample_device_used_gib()[0]
 
         trajectories = []
         rewards: list[float] = []
@@ -735,6 +810,7 @@ def main() -> None:
         ppo_stop_reason: str | None = None
         epoch_clip_fracs: list[float] = []
         epoch_abs_log_ratios: list[float] = []
+        weights_dirty: bool = False
         for ppo_ep in range(max(args.ppo_epochs, 1)):
             optimizer.zero_grad(set_to_none=True)
             log_m = (ppo_ep == 0)
@@ -742,16 +818,17 @@ def main() -> None:
             ep_clip_before = clip_frac_accum
             ep_abs_log_before = abs_log_ratio_accum
             if args.pack_batch:
-                for chunk in _chunk_by_tokens(active_items):
+                for chunk in _chunk_by_tokens(active_items, max_toks=args.pack_max_tokens):
                     _process_packed_group(chunk, requires_grad=True, log_metrics=log_m)
                 if log_m:
-                    for chunk in _chunk_by_tokens(inactive_items):
+                    for chunk in _chunk_by_tokens(inactive_items, max_toks=args.pack_max_tokens):
                         _process_packed_group(chunk, requires_grad=False, log_metrics=True)
             else:
                 for traj, adv in non_empty:
                     if adv == 0.0 and not log_m:
                         continue
                     _process_packed_group([(traj, adv)], requires_grad=(adv != 0.0), log_metrics=log_m)
+            peak_device_used_gib = max(peak_device_used_gib, _sample_device_used_gib()[0])
 
             ep_count = n_active - ep_active_before
             if ep_count > 0:
@@ -778,6 +855,7 @@ def main() -> None:
                     max_norm=1.0,
                 )
                 optimizer.step()
+                weights_dirty = True
                 ppo_epochs_run += 1
 
                 # bitwise_fp8 reads vLLM's FP8 weights directly in forward, so sync between mini-epochs.
@@ -787,6 +865,7 @@ def main() -> None:
                         for name, tensor in trainer.iter_vllm_merged_weights()
                     ]
                     sync_lora_to_vllm(llm, mid_weights, is_fp8=True, trainer=trainer)
+                    weights_dirty = False
                     del mid_weights
             else:
                 break
@@ -796,13 +875,15 @@ def main() -> None:
         weights = [
             (name, tensor.detach().contiguous().clone())
             for name, tensor in trainer.iter_vllm_merged_weights()
-        ]
+        ] if weights_dirty else []
         if use_sleep_offload:
             _offload_trainer(trainer, optimizer)
             trainer_on_gpu = False
             llm.wake_up()
             vllm_asleep = False
-        sync_sec = sync_lora_to_vllm(llm, weights, is_fp8=is_fp8, trainer=trainer)
+        sync_skipped: bool = not weights_dirty
+        sync_sec = 0.0 if sync_skipped else sync_lora_to_vllm(llm, weights, is_fp8=is_fp8, trainer=trainer)
+        peak_device_used_gib = max(peak_device_used_gib, _sample_device_used_gib()[0])
         del weights
 
         if all_roll_lps:
@@ -815,6 +896,11 @@ def main() -> None:
             max_abs_diff = 0.0
             bitwise_exact_frac = 1.0
         peak_hbm_gb = torch.cuda.max_memory_allocated() / 1e9
+        peak_alloc_gib = torch.cuda.max_memory_allocated() / 1024**3
+        peak_reserved_gib = torch.cuda.max_memory_reserved() / 1024**3
+        step_flip_rate = (sum(flip_any) / len(flip_any)) if flip_any else None
+        accepted_gen_tokens = sum(len(t["gen_ids"]) for t in trajectories)
+        step_sec = time.perf_counter() - step_t0
         rec = {
             "step": step,
             "mean_reward": sum(rewards) / max(len(rewards), 1),
@@ -823,17 +909,27 @@ def main() -> None:
             "rollout_tok_per_sec": total_gen_tokens / max(rollout_sec, 1e-6),
             "train_sec": train_sec,
             "sync_sec": sync_sec,
+            "sync_skipped": sync_skipped,
+            "step_sec": step_sec,
+            "accepted_gen_tokens": accepted_gen_tokens,
+            "accepted_train_tok_per_sec": accepted_gen_tokens / max(step_sec, 1e-6),
             "peak_hbm_gb": peak_hbm_gb,
+            "peak_alloc_gib": peak_alloc_gib,
+            "peak_reserved_gib": peak_reserved_gib,
+            "peak_device_used_gib": peak_device_used_gib,
+            "device_total_gib": device_total_gib,
+            "gpu_name": gpu_name,
             "dapo_groups_generated": dapo_groups_generated,
             "dapo_groups_active": dapo_groups_active,
             "dapo_groups_kept": dapo_groups_kept,
             "dapo_zero_var_frac": dapo_zero_var_frac,
             "dapo_resample_rounds": dapo_resample_rounds,
+            "dapo_underfilled": dapo_groups_kept < target_active,
             "kl_k3": kl_k3,
             "max_abs_diff": max_abs_diff,
             "bitwise_exact_frac": bitwise_exact_frac,
             "expert_flip_rate": {
-                "any_flip_frac": (sum(flip_any) / len(flip_any)) if flip_any else None,
+                "any_flip_frac": step_flip_rate,
                 "mean_experts_flipped": (sum(flip_mean) / len(flip_mean)) if flip_mean else None,
                 "num_layers": num_layers,
             },
@@ -854,7 +950,9 @@ def main() -> None:
             f"boxed={rec['boxed_frac']:.3f} tok/s={rec['rollout_tok_per_sec']:.1f} "
             f"kl_k3={kl_k3:.2e} ep={ppo_epochs_run}/{args.ppo_epochs}({ppo_stop_reason or 'full'}) "
             f"act={dapo_groups_active}/{dapo_groups_generated} "
-            f"hbm={peak_hbm_gb:.1f}GB sync={sync_sec:.2f}s",
+            f"flip={'n/a' if step_flip_rate is None else f'{step_flip_rate:.4f}'} "
+            f"hbm={peak_hbm_gb:.1f}GB alloc={peak_alloc_gib:.1f}GiB dev={peak_device_used_gib:.1f}GiB "
+            f"sync={sync_sec:.2f}s",
             flush=True,
         )
 
@@ -891,7 +989,18 @@ def main() -> None:
         "mean_rollout_tok_per_sec": (
             sum(r["rollout_tok_per_sec"] for r in step_records) / max(len(step_records), 1)
         ),
+        "mean_accepted_train_tok_per_sec": (
+            sum(r["accepted_train_tok_per_sec"] for r in step_records) / max(len(step_records), 1)
+        ),
+        "dapo_underfilled_frac": (
+            sum(r["dapo_underfilled"] for r in step_records) / max(len(step_records), 1)
+        ),
         "max_peak_hbm_gb": max((r["peak_hbm_gb"] for r in step_records), default=0.0),
+        "gpu_name": gpu_name,
+        "device_total_gib": device_total_gib,
+        "max_peak_alloc_gib": max((r["peak_alloc_gib"] for r in step_records), default=0.0),
+        "max_peak_reserved_gib": max((r["peak_reserved_gib"] for r in step_records), default=0.0),
+        "max_peak_device_used_gib": max((r["peak_device_used_gib"] for r in step_records), default=0.0),
         "mean_dapo_zero_var_frac": (
             sum(r["dapo_zero_var_frac"] for r in step_records) / max(len(step_records), 1)
         ),
@@ -905,17 +1014,7 @@ def main() -> None:
         "max_abs_diff": max((r["max_abs_diff"] for r in step_records), default=0.0),
         "mean_sync_sec": sum(r["sync_sec"] for r in step_records) / max(len(step_records), 1),
         "mean_reward": sum(r["mean_reward"] for r in step_records) / max(len(step_records), 1),
-        "mean_expert_flip_rate": (
-            sum(
-                r["expert_flip_rate"]["any_flip_frac"]
-                for r in step_records
-                if r["expert_flip_rate"]["any_flip_frac"] is not None
-            )
-            / max(
-                sum(1 for r in step_records if r["expert_flip_rate"]["any_flip_frac"] is not None),
-                1,
-            )
-        ),
+        "mean_expert_flip_rate": _mean_expert_flip_rate(step_records),
         "eval_before": eval_before,
         "eval_after": eval_after,
         "steps_log": step_records,
