@@ -11,10 +11,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import time
 
-from bitwise_flashrl_moe.grpo import extract_boxed, math_reward, normalize_answer
+from bitwise_flashrl_moe.grpo import extract_boxed, math_answers_equiv, normalize_answer
+
+EVAL_DATASETS = ("math500", "gsm8k", "aime24", "aime25", "amc23", "olympiadbench")
+_PROMPT_PREFIX = "Solve step by step and end with \\boxed{answer}: "
 
 
 def merge_lora_delta(base, lora_A, lora_B, scale: float):
@@ -42,6 +46,14 @@ def aggregate_by_mode(records: list[dict]) -> dict[str, dict]:
     return out
 
 
+def _eval_row(problem: str, answer: str) -> dict[str, str]:
+    return {
+        "prompt": f"{_PROMPT_PREFIX}{problem}",
+        "answer": str(answer),
+        "problem": str(problem),
+    }
+
+
 def load_eval_dataset(dataset: str, limit: int) -> list[dict[str, str]]:
     from datasets import load_dataset
 
@@ -50,23 +62,105 @@ def load_eval_dataset(dataset: str, limit: int) -> list[dict[str, str]]:
         rows = []
         for row in ds:
             ans = str(row["answer"]).split("####")[-1].strip()
-            rows.append(
-                {
-                    "prompt": f"Solve step by step and end with \\boxed{{answer}}: {row['question']}",
-                    "answer": normalize_answer(ans),
-                }
-            )
+            rec = _eval_row(str(row["question"]), normalize_answer(ans))
+            rows.append(rec)
         return rows[:limit] if limit > 0 else rows
+
+    if dataset == "aime24":
+        ds = load_dataset("HuggingFaceH4/aime_2024", split="train")
+        rows = [_eval_row(str(row["problem"]), str(row["answer"])) for row in ds]
+        return rows[:limit] if limit > 0 else rows
+
+    if dataset == "aime25":
+        try:
+            ds = load_dataset("math-ai/aime25", split="test")
+        except Exception:
+            ds = load_dataset("yentinglin/aime_2025", split="train")
+        rows = [
+            _eval_row(str(row.get("problem") or row.get("question")), str(row["answer"]))
+            for row in ds
+        ]
+        return rows[:limit] if limit > 0 else rows
+
+    if dataset == "amc23":
+        ds = load_dataset("math-ai/amc23", split="test")
+        rows = [
+            _eval_row(str(row.get("question") or row.get("problem")), str(row["answer"]))
+            for row in ds
+        ]
+        return rows[:limit] if limit > 0 else rows
+
+    if dataset == "olympiadbench":
+        ds = load_dataset("Hothan/OlympiadBench", "OE_TO_maths_en_COMP", split="train")
+        rows = []
+        for row in ds:
+            fa = row.get("final_answer")
+            if not (isinstance(fa, (list, tuple)) and len(fa) == 1):
+                continue
+            rows.append(_eval_row(str(row["question"]), str(fa[0])))
+        return rows[:limit] if limit > 0 else rows
+
+    if dataset != "math500":
+        raise ValueError(f"unknown dataset {dataset!r}; expected one of {EVAL_DATASETS}")
 
     ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
     rows = [
-        {
-            "prompt": f"Solve step by step and end with \\boxed{{answer}}: {row['problem']}",
-            "answer": normalize_answer(str(row["answer"])),
-        }
+        _eval_row(str(row["problem"]), normalize_answer(str(row["answer"])))
         for row in ds
     ][350:]
     return rows[:limit] if limit > 0 else rows
+
+
+def load_math500_train_problems() -> list[str]:
+    from datasets import load_dataset
+
+    ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
+    return [str(row["problem"]) for row in list(ds)[:350]]
+
+
+def _norm_problem_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text).lower())
+
+
+def _row_problem(row: dict) -> str:
+    if row.get("problem"):
+        return str(row["problem"])
+    prompt = str(row.get("prompt", ""))
+    return prompt[len(_PROMPT_PREFIX) :] if prompt.startswith(_PROMPT_PREFIX) else prompt
+
+
+def count_problem_overlap(eval_rows, train_problems) -> dict:
+    train_keys = {_norm_problem_text(p) for p in train_problems}
+    train_keys.discard("")
+    n_overlap = sum(1 for r in eval_rows if _norm_problem_text(_row_problem(r)) in train_keys)
+    return {"n_overlap": n_overlap, "n_eval": len(eval_rows), "n_train": len(list(train_problems))}
+
+
+def compute_paired_delta(base_correct: list[bool], cand_correct: list[bool]) -> dict:
+    wins = losses = both_correct = both_wrong = 0
+    for b, c in zip(base_correct, cand_correct):
+        if b and c:
+            both_correct += 1
+        elif (not b) and (not c):
+            both_wrong += 1
+        elif c and not b:
+            wins += 1
+        else:
+            losses += 1
+    n = max(len(base_correct), 1)
+    delta_correct = int(sum(cand_correct) - sum(base_correct))
+    return {
+        "delta_correct": delta_correct,
+        "delta_accuracy": delta_correct / n,
+        "wins": wins,
+        "losses": losses,
+        "both_correct": both_correct,
+        "both_wrong": both_wrong,
+    }
+
+
+def _public_metrics(metrics: dict) -> dict:
+    return {k: v for k, v in metrics.items() if k != "per_item_correct"}
 
 
 def evaluate_heldout(llm, eval_rows: list[dict[str, str]], max_tokens: int, seed: int) -> dict:
@@ -79,13 +173,21 @@ def evaluate_heldout(llm, eval_rows: list[dict[str, str]], max_tokens: int, seed
     outputs = llm.generate(prompts, sp)
     correct = 0
     boxed = 0
+    truncated_count = 0
     total_tokens = 0
+    per_item_correct: list[bool] = []
     for out, gold in zip(outputs, golds):
         seq = out.outputs[0]
-        total_tokens += len(seq.token_ids)
-        if extract_boxed(seq.text) is not None:
+        ntok = len(seq.token_ids)
+        total_tokens += ntok
+        if ntok >= max_tokens:
+            truncated_count += 1
+        pred = extract_boxed(seq.text)
+        if pred is not None:
             boxed += 1
-        if math_reward(seq.text, gold, format_bonus=0.0) >= 1.0:
+        ok = math_answers_equiv(pred, gold)
+        per_item_correct.append(ok)
+        if ok:
             correct += 1
     elapsed = time.perf_counter() - t0
     n = max(len(eval_rows), 1)
@@ -94,9 +196,14 @@ def evaluate_heldout(llm, eval_rows: list[dict[str, str]], max_tokens: int, seed
         "correct": correct,
         "accuracy": correct / n,
         "boxed_frac": boxed / n,
+        "truncated_count": truncated_count,
+        "truncated_frac": truncated_count / n,
         "total_tokens": total_tokens,
+        "avg_tokens": total_tokens / n,
+        "tokens_per_correct": (total_tokens / correct) if correct > 0 else None,
         "eval_sec": elapsed,
         "eval_tok_per_sec": total_tokens / max(elapsed, 1e-6),
+        "per_item_correct": per_item_correct,
     }
 
 
@@ -246,9 +353,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", default="Qwen/Qwen3-30B-A3B")
     p.add_argument("--checkpoint-dir", type=Path, default=None)
     p.add_argument("--checkpoints", type=Path, nargs="*", default=None)
-    p.add_argument("--dataset", choices=("math500", "gsm8k"), default="math500")
+    p.add_argument("--dataset", choices=EVAL_DATASETS, default="math500")
+    p.add_argument("--datasets", default="", help="Comma-separated dataset names")
     p.add_argument("--eval-samples", type=int, default=150)
     p.add_argument("--max-tokens", type=int, default=1024)
+    p.add_argument("--max-tokens-list", default="", help="Comma-separated token caps")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gpu-mem-util", type=float, default=0.90)
     p.add_argument("--out", type=Path, default=Path("results/eval_bf16_math500_summary.json"))
@@ -264,7 +373,17 @@ def main() -> None:
     from vllm import LLM
     from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
 
-    eval_rows = load_eval_dataset(args.dataset, args.eval_samples)
+    datasets = [s.strip() for s in args.datasets.split(",") if s.strip()] or [args.dataset]
+    unknown = [ds for ds in datasets if ds not in EVAL_DATASETS]
+    if unknown:
+        raise SystemExit(f"unknown --datasets entries: {unknown}; expected {EVAL_DATASETS}")
+    max_tokens_list = (
+        [int(s.strip()) for s in args.max_tokens_list.split(",") if s.strip()]
+        or [args.max_tokens]
+    )
+    loaded = {ds: load_eval_dataset(ds, args.eval_samples) for ds in datasets}
+    train_problems = load_math500_train_problems()
+    overlap = {ds: count_problem_overlap(loaded[ds], train_problems) for ds in datasets}
     ckpt_paths = collect_checkpoints(args.checkpoint_dir, args.checkpoints)
 
     llm = LLM(
@@ -293,44 +412,78 @@ def main() -> None:
     base_snap = holder["base"]
     base_experts = holder.get("base_experts")
 
-    base_metrics = evaluate_heldout(llm, eval_rows, max_tokens=args.max_tokens, seed=args.seed)
-    print(
-        f"[eval base] acc={base_metrics['accuracy']:.4f} "
-        f"({base_metrics['correct']}/{base_metrics['num_samples']}) "
-        f"boxed={base_metrics['boxed_frac']:.3f}",
-        flush=True,
-    )
+    matrix: dict[str, dict] = {}
+    base_items: dict[str, list[bool]] = {}
+    for ds in datasets:
+        for mt in max_tokens_list:
+            key = f"{ds}_t{mt}"
+            base_metrics = evaluate_heldout(llm, loaded[ds], max_tokens=mt, seed=args.seed)
+            base_items[key] = list(base_metrics["per_item_correct"])
+            matrix[key] = {
+                "base": _public_metrics(base_metrics),
+                "runs": [],
+                "overlap_with_math500_train": overlap[ds],
+                "by_mode": {},
+            }
+            print(
+                f"[eval base {key}] acc={base_metrics['accuracy']:.4f} "
+                f"({base_metrics['correct']}/{base_metrics['num_samples']}) "
+                f"boxed={base_metrics['boxed_frac']:.3f}",
+                flush=True,
+            )
 
-    runs: list[dict] = []
     for path in ckpt_paths:
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         apply_weights(llm, merged_weights_from_ckpt(base_snap, ckpt), base_experts=base_experts, ckpt=ckpt)
-        metrics = evaluate_heldout(llm, eval_rows, max_tokens=args.max_tokens, seed=args.seed)
-        rec = {
-            "path": str(path),
-            "mode": ckpt.get("mode"),
-            "seed": ckpt.get("seed"),
-            "steps": ckpt.get("steps"),
-            **metrics,
-        }
-        runs.append(rec)
-        print(
-            f"[eval {path.name}] mode={rec['mode']} seed={rec['seed']} "
-            f"acc={metrics['accuracy']:.4f} boxed={metrics['boxed_frac']:.3f}",
-            flush=True,
-        )
+        for ds in datasets:
+            for mt in max_tokens_list:
+                key = f"{ds}_t{mt}"
+                metrics = evaluate_heldout(llm, loaded[ds], max_tokens=mt, seed=args.seed)
+                rec = {
+                    "path": str(path),
+                    "mode": ckpt.get("mode"),
+                    "seed": ckpt.get("seed"),
+                    "steps": ckpt.get("steps"),
+                    **_public_metrics(metrics),
+                    "paired_vs_base": compute_paired_delta(
+                        base_items[key], metrics["per_item_correct"]
+                    ),
+                }
+                matrix[key]["runs"].append(rec)
+                print(
+                    f"[eval {path.name} {key}] mode={rec['mode']} seed={rec['seed']} "
+                    f"acc={metrics['accuracy']:.4f} boxed={metrics['boxed_frac']:.3f}",
+                    flush=True,
+                )
 
-    summary = {
-        "model": args.model,
-        "dataset": args.dataset,
-        "precision": "bfloat16",
-        "eval_samples": args.eval_samples,
-        "max_tokens": args.max_tokens,
-        "temperature": 0.0,
-        "base": base_metrics,
-        "runs": runs,
-        "by_mode": aggregate_by_mode(runs),
-    }
+    for key, cell in matrix.items():
+        cell["by_mode"] = aggregate_by_mode(cell["runs"])
+
+    single = len(datasets) == 1 and len(max_tokens_list) == 1
+    if single:
+        key = f"{datasets[0]}_t{max_tokens_list[0]}"
+        summary = {
+            "model": args.model,
+            "dataset": datasets[0],
+            "precision": "bfloat16",
+            "eval_samples": args.eval_samples,
+            "max_tokens": max_tokens_list[0],
+            "temperature": 0.0,
+            "base": matrix[key]["base"],
+            "runs": matrix[key]["runs"],
+            "by_mode": matrix[key]["by_mode"],
+            "matrix": matrix,
+        }
+    else:
+        summary = {
+            "model": args.model,
+            "datasets": datasets,
+            "precision": "bfloat16",
+            "eval_samples": args.eval_samples,
+            "max_tokens_list": max_tokens_list,
+            "temperature": 0.0,
+            "matrix": matrix,
+        }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({k: v for k, v in summary.items() if k != "runs"}, indent=2))

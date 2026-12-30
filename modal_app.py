@@ -29,6 +29,7 @@ image = (
         "accelerate>=1.6.0",
         "huggingface-hub>=0.30.0",
         "datasets>=3.0.0",
+        "sympy",
     )
     .env({"HF_HOME": "/data/hf_cache", "PYTHONPATH": "/app/src"})
     .add_local_dir(ROOT / "src", "/app/src")
@@ -258,7 +259,7 @@ def run_grpo_moe(
     gpu="H200",
     memory=196608,
     volumes={"/data": DATA_VOL},
-    timeout=3600,
+    timeout=5400,
     retries=0,
 )
 def run_eval_moe_bf16(
@@ -267,31 +268,35 @@ def run_eval_moe_bf16(
     max_tokens: int = 1024,
     checkpoint_dir: str = "/data/checkpoints",
     dataset: str = "math500",
+    eval_datasets: str = "",
+    eval_max_tokens_list: str = "",
 ) -> dict:
-    out_path = Path("/data/results") / f"eval_bf16_{dataset}_summary.json"
+    tag = eval_datasets.replace(",", "_") if eval_datasets else dataset
+    out_path = Path("/data/results") / f"eval_bf16_{tag}_summary.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PYTHONPATH"] = "/app/src"
-    subprocess.run(
-        [
-            "python",
-            "/app/scripts/eval_moe_bf16.py",
-            "--model",
-            model,
-            "--dataset",
-            dataset,
-            "--checkpoint-dir",
-            checkpoint_dir,
-            "--eval-samples",
-            str(eval_samples),
-            "--max-tokens",
-            str(max_tokens),
-            "--out",
-            str(out_path),
-        ],
-        check=True,
-        env=env,
-    )
+    cmd = [
+        "python",
+        "/app/scripts/eval_moe_bf16.py",
+        "--model",
+        model,
+        "--dataset",
+        dataset,
+        "--checkpoint-dir",
+        checkpoint_dir,
+        "--eval-samples",
+        str(eval_samples),
+        "--max-tokens",
+        str(max_tokens),
+        "--out",
+        str(out_path),
+    ]
+    if eval_datasets:
+        cmd.extend(["--datasets", eval_datasets])
+    if eval_max_tokens_list:
+        cmd.extend(["--max-tokens-list", eval_max_tokens_list])
+    subprocess.run(cmd, check=True, env=env)
     DATA_VOL.commit()
     return json.loads(out_path.read_text())
 
@@ -416,6 +421,8 @@ def main(
     ckpt_dir: str = "/data/checkpoints",
     eval_bf16: bool = False,
     eval_dataset: str = "math500",
+    eval_datasets: str = "",
+    eval_max_tokens_list: str = "",
     bench_speedup: bool = False,
     verify_expert_lora: bool = False,
     verify_bitwise_fp8: bool = False,
@@ -511,9 +518,12 @@ def main(
             max_tokens=eval_max_tokens,
             checkpoint_dir=ckpt_dir,
             dataset=eval_dataset,
+            eval_datasets=eval_datasets,
+            eval_max_tokens_list=eval_max_tokens_list,
         )
         tag_sfx = f"_{out_tag}" if out_tag else ""
-        local_out = ROOT / "results" / f"eval_bf16_{eval_dataset}{tag_sfx}_summary.json"
+        ds_tag = eval_datasets.replace(",", "_") if eval_datasets else eval_dataset
+        local_out = ROOT / "results" / f"eval_bf16_{ds_tag}{tag_sfx}_summary.json"
         local_out.parent.mkdir(parents=True, exist_ok=True)
         local_out.write_text(json.dumps(report, indent=2) + "\n")
         print(f"Saved summary to {local_out}")

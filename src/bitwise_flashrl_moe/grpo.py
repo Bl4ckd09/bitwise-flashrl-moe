@@ -48,12 +48,64 @@ def normalize_answer(ans: str | None) -> str:
     return s
 
 
-def math_reward(completion: str, gold: str, format_bonus: float = 0.0) -> float:
+def _parse_math_number(ans: str) -> float | None:
+    s = normalize_answer(ans).replace("\\dfrac", "\\frac")
+    frac = re.fullmatch(r"\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
+    if frac:
+        den = float(frac.group(2))
+        return None if den == 0.0 else float(frac.group(1)) / den
+    slash = re.fullmatch(r"(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)", s)
+    if slash:
+        den = float(slash.group(2))
+        return None if den == 0.0 else float(slash.group(1)) / den
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def math_answers_equiv(pred: str | None, gold: str | None) -> bool:
+    """True if pred matches gold by normalize, AIME ints, 1e-6 numeric, or sympy."""
+    if pred is None or gold is None:
+        return False
+    np_, ng = normalize_answer(pred), normalize_answer(gold)
+    if np_ and ng and np_ == ng:
+        return True
+    if re.fullmatch(r"-?\d+", np_ or "") and re.fullmatch(r"-?\d+", ng or ""):
+        if int(np_) == int(ng):
+            return True
+    fp, fg = _parse_math_number(pred), _parse_math_number(gold)
+    if fp is not None and fg is not None and abs(fp - fg) <= 1e-6:
+        return True
+    try:
+        import sympy
+
+        def _sym(s: str):
+            t = normalize_answer(s).replace("\\dfrac", "\\frac")
+            t = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", t)
+            t = t.replace("^", "**")
+            return sympy.simplify(sympy.sympify(t))
+
+        diff = sympy.simplify(_sym(pred) - _sym(gold))
+        return bool(diff == 0)
+    except Exception:
+        return False
+
+
+def math_reward(
+    completion: str,
+    gold: str,
+    format_bonus: float = 0.0,
+    use_equiv: bool = False,
+) -> float:
     """Binary verifiable math reward with optional small format bonus."""
     pred = extract_boxed(completion)
     if pred is None:
         return 0.0
-    if normalize_answer(pred) == normalize_answer(gold):
+    matched = math_answers_equiv(pred, gold) if use_equiv else (
+        normalize_answer(pred) == normalize_answer(gold)
+    )
+    if matched:
         return 1.0
     return format_bonus
 
