@@ -192,43 +192,69 @@ def test_should_stop_ppo_epochs_triggers():
     assert should_stop_ppo_epochs(0.50, 0.10, max_clip_frac=0.0, target_kl=0.0) == (False, None)
 
 
-def test_should_stop_ppo_epochs_before_optimizer_step():
+def _run_ppo_epochs(clip_fracs, adaptive=True, mode="bitwise_fp8"):
     import ast
+    import time
     from pathlib import Path
     from types import SimpleNamespace
     from bitwise_flashrl_moe.grpo import should_stop_ppo_epochs
 
-    # Run the real mini-epoch loop from the trainer script without loading a GPU model.
+    # Run the real mini-epoch loop and post-loop sync from the trainer script without loading a GPU model.
     tree = ast.parse((Path(__file__).resolve().parents[1] / "scripts/train_grpo_moe.py").read_text())
-    loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For) and getattr(n.target, "id", "") == "ppo_ep")
-    code = compile(ast.Module(body=[loop], type_ignores=[]), "train_grpo_moe.py", "exec")
+    body = next(n for n in ast.walk(tree) if isinstance(n, ast.For) and getattr(n.target, "id", "") == "step").body
+    src = [ast.unparse(n) for n in body]
+    start = next(i for i, s in enumerate(src) if s.startswith("weights_dirty"))
+    end = next(i for i, s in enumerate(src) if s.startswith("sync_sec"))
+    code = compile(ast.Module(body=body[start : end + 1], type_ignores=[]), "train_grpo_moe.py", "exec")
 
+    w = torch.zeros(1, requires_grad=True)
+    syncs, clips = [], iter(clip_fracs)
+
+    def backward(items, requires_grad, log_metrics):
+        (w + 1.0).sum().backward()
+        ns["n_active"] += 1
+        ns["clip_frac_accum"] += next(clips)
+
+    ns = dict(
+        torch=torch, time=time, train_t0=time.perf_counter(), should_stop_ppo_epochs=should_stop_ppo_epochs,
+        llm=None, is_fp8=True, use_sleep_offload=False,
+        args=SimpleNamespace(ppo_epochs=len(clip_fracs), adaptive_ppo_epochs=adaptive,
+                             max_clip_frac=0.25, target_kl=0.02, pack_batch=True, mode=mode),
+        optimizer=torch.optim.SGD([w], lr=1.0),
+        trainer=SimpleNamespace(parameters=lambda: [w], iter_vllm_merged_weights=lambda: [("w", w)]),
+        sync_lora_to_vllm=lambda *a, **k: syncs.append(1) or 0.5,
+        active_items=[({}, 1.0)], inactive_items=[],
+        _chunk_by_tokens=lambda items: [items] if items else [],
+        _process_packed_group=backward,
+        n_active=0, clip_frac_accum=0.0, abs_log_ratio_accum=0.0,
+        ppo_epochs_run=0, ppo_stop_reason=None, epoch_clip_fracs=[], epoch_abs_log_ratios=[],
+    )
+    exec(code, ns)
+    assert ns["ppo_epochs_run"] == round(-w.item())
+    ns["n_syncs"], ns["grad_cleared"] = len(syncs), w.grad is None
+    return ns
+
+
+def test_weights_dirty_skips_redundant_post_loop_sync():
+    # Epoch 1 is rejected right after the mid-epoch sync, so only that one sync runs.
+    ns = _run_ppo_epochs([0.0, 0.5, 0.0])
+    assert ns["ppo_stop_reason"] == "clip_frac"
+    assert (ns["n_syncs"], ns["sync_skipped"], ns["sync_sec"]) == (1, True, 0.0)
+
+    # The final epoch stepped without a mid-epoch sync, so the post-loop sync still runs.
+    ns = _run_ppo_epochs([0.0, 0.0, 0.0])
+    assert (ns["n_syncs"], ns["sync_skipped"], ns["sync_sec"]) == (3, False, 0.5)
+
+    # Modes without mid-epoch sync must sync after an early stop.
+    ns = _run_ppo_epochs([0.0, 0.5, 0.0], mode="fp8_gspo")
+    assert (ns["n_syncs"], ns["sync_skipped"], ns["sync_sec"]) == (1, False, 0.5)
+
+
+def test_should_stop_ppo_epochs_before_optimizer_step():
     def run(clip_fracs, adaptive=True):
-        w = torch.zeros(1, requires_grad=True)
-        syncs, clips = [], iter(clip_fracs)
-
-        def backward(items, requires_grad, log_metrics):
-            (w + 1.0).sum().backward()
-            ns["n_active"] += 1
-            ns["clip_frac_accum"] += next(clips)
-
-        ns = dict(
-            torch=torch, should_stop_ppo_epochs=should_stop_ppo_epochs, llm=None,
-            args=SimpleNamespace(ppo_epochs=len(clip_fracs), adaptive_ppo_epochs=adaptive,
-                                 max_clip_frac=0.25, target_kl=0.02, pack_batch=True, mode="bitwise_fp8"),
-            optimizer=torch.optim.SGD([w], lr=1.0),
-            trainer=SimpleNamespace(parameters=lambda: [w], iter_vllm_merged_weights=lambda: [("w", w)]),
-            sync_lora_to_vllm=lambda *a, **k: syncs.append(1),
-            active_items=[({}, 1.0)], inactive_items=[],
-            _chunk_by_tokens=lambda items: [items] if items else [],
-            _process_packed_group=backward,
-            n_active=0, clip_frac_accum=0.0, abs_log_ratio_accum=0.0,
-            ppo_epochs_run=0, ppo_stop_reason=None, epoch_clip_fracs=[], epoch_abs_log_ratios=[],
-        )
-        exec(code, ns)
-        steps = round(-w.item())
-        assert ns["ppo_epochs_run"] == steps
-        return steps, len(syncs), ns["ppo_stop_reason"], ns["epoch_clip_fracs"], w.grad is None
+        ns = _run_ppo_epochs(clip_fracs, adaptive)
+        mid_syncs = ns["n_syncs"] - (not ns["sync_skipped"])
+        return ns["ppo_epochs_run"], mid_syncs, ns["ppo_stop_reason"], ns["epoch_clip_fracs"], ns["grad_cleared"]
 
     # Epoch 0 steps even over threshold; epoch 1 is recorded but discarded before stepping.
     assert run([0.5, 0.5, 0.0]) == (1, 1, "clip_frac", [0.5, 0.5], True)

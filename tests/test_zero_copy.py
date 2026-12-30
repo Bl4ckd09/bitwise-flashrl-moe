@@ -255,24 +255,29 @@ def test_direct_low_rank_lora_matches_dense_dw():
     assert torch.allclose(gb2, gb2_ref, atol=1e-4)
 
 
-def test_from_vllm_model_fp8_expert_lora_zero_copy():
-    vllm_model = _make_mock_vllm_model(num_layers=1, hidden=16, heads=2, kv_heads=1, experts=4, inter=8)
-    layer = vllm_model.model.layers[0]
-    for lin in (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate):
-        q, s = _quant_fp8_linear(lin.weight.detach())
-        lin.weight = nn.Parameter(q, requires_grad=False)
-        lin.weight_scale = nn.Parameter(s, requires_grad=False)
-        lin.quant_method = _MockFp8LinearMethod()
-    routed = layer.mlp.experts.routed_experts
-    w13_q, w13_s = _quant_fp8_experts(routed.w13_weight.detach())
-    w2_q, w2_s = _quant_fp8_experts(routed.w2_weight.detach())
-    routed.w13_weight = nn.Parameter(w13_q, requires_grad=False)
-    routed.w13_weight_scale = nn.Parameter(w13_s, requires_grad=False)
-    routed.w2_weight = nn.Parameter(w2_q, requires_grad=False)
-    routed.w2_weight_scale = nn.Parameter(w2_s, requires_grad=False)
-    routed.quant_method = _MockFp8MoEMethod()
-    layer.self_attn.rotary_emb = nn.Module()
+def _make_mock_fp8_vllm_model(num_layers: int = 1):
+    vllm_model = _make_mock_vllm_model(num_layers=num_layers, hidden=16, heads=2, kv_heads=1, experts=4, inter=8)
+    for layer in vllm_model.model.layers:
+        for lin in (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate):
+            q, s = _quant_fp8_linear(lin.weight.detach())
+            lin.weight = nn.Parameter(q, requires_grad=False)
+            lin.weight_scale = nn.Parameter(s, requires_grad=False)
+            lin.quant_method = _MockFp8LinearMethod()
+        routed = layer.mlp.experts.routed_experts
+        w13_q, w13_s = _quant_fp8_experts(routed.w13_weight.detach())
+        w2_q, w2_s = _quant_fp8_experts(routed.w2_weight.detach())
+        routed.w13_weight = nn.Parameter(w13_q, requires_grad=False)
+        routed.w13_weight_scale = nn.Parameter(w13_s, requires_grad=False)
+        routed.w2_weight = nn.Parameter(w2_q, requires_grad=False)
+        routed.w2_weight_scale = nn.Parameter(w2_s, requires_grad=False)
+        routed.quant_method = _MockFp8MoEMethod()
+        layer.self_attn.rotary_emb = nn.Module()
+    return vllm_model
 
+
+def test_from_vllm_model_fp8_expert_lora_zero_copy():
+    vllm_model = _make_mock_fp8_vllm_model()
+    routed = vllm_model.model.layers[0].mlp.experts.routed_experts
     trainer = BitwiseQwen3MoEForCausalLM.from_vllm_model(
         vllm_model, lora_rank=4, lora_alpha=8.0, router_lora_rank=2, expert_lora_rank=4, max_position=64
     )
@@ -289,3 +294,70 @@ def test_from_vllm_model_fp8_expert_lora_zero_copy():
     assert base_cpu is not None
     assert base_cpu["w13"].device.type == "cpu"
     assert base_cpu["w13"].data_ptr() != routed.w13_weight.data_ptr()
+
+
+def test_gpu_base_fp8_experts_sync_matches_cpu_base():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from train_grpo_moe import sync_lora_to_vllm
+
+    keys = ("w13", "w13_scale", "w2", "w2_scale")
+    names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+
+    def as_bytes(t):
+        return t.detach().contiguous().view(torch.uint8).clone()
+
+    def live(model):
+        return [as_bytes(getattr(l.mlp.experts.routed_experts, n)) for l in model.model.layers for n in names]
+
+    def run(gpu_base):
+        torch.manual_seed(0)
+        model = _make_mock_fp8_vllm_model(num_layers=3)
+        if torch.cuda.is_available():
+            model.cuda()
+        trainer = BitwiseQwen3MoEForCausalLM.from_vllm_model(
+            model, lora_rank=4, lora_alpha=8.0, expert_lora_rank=4, max_position=64,
+            gpu_base_fp8_experts=gpu_base,
+        )
+        with torch.no_grad():
+            for t_layer in trainer.layers:
+                t_layer.expert_lora_B13.normal_()
+                t_layer.expert_lora_B2.normal_()
+
+        def load_weights(_):
+            for m in model.modules():
+                if getattr(m, "weight", None) is not None and m.weight.dtype == torch.bfloat16:
+                    m.weight.data.fill_(1.0)
+
+        model.load_weights = load_weights
+        llm = SimpleNamespace(
+            apply_model=lambda fn: fn(model),
+            llm_engine=SimpleNamespace(vllm_config=SimpleNamespace(cache_config=None)),
+        )
+        before = live(model)
+        sync_lora_to_vllm(llm, [], is_fp8=True, trainer=trainer)
+        after = live(model)
+        sync_lora_to_vllm(llm, [], is_fp8=True, trainer=trainer)
+        # Re-syncing from an immutable base must reproduce the same bytes.
+        assert all(torch.equal(a, b) for a, b in zip(after, live(model)))
+        assert not any(torch.equal(a, b) for a, b in zip(before[::2], after[::2]))
+        return model, trainer, before, after
+
+    _, cpu_trainer, _, cpu_after = run(False)
+    model, trainer, before, gpu_after = run(True)
+
+    assert all(t.__dict__["_base_fp8_experts_gpu"] is None for t in cpu_trainer.layers)
+    snapshot = []
+    for t_layer, v_layer in zip(trainer.layers, model.model.layers):
+        assert t_layer.__dict__["_base_fp8_experts_cpu"] is None
+        base = t_layer.__dict__["_base_fp8_experts_gpu"]
+        routed = v_layer.mlp.experts.routed_experts
+        for k, n in zip(keys, names):
+            w = getattr(routed, n)
+            assert base[k].device == w.device
+            assert base[k].data_ptr() != w.data_ptr()
+            snapshot.append(as_bytes(base[k]))
+    assert all(torch.equal(a, b) for a, b in zip(snapshot, before))
+    assert all(torch.equal(a, b) for a, b in zip(gpu_after, cpu_after))

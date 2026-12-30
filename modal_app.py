@@ -179,9 +179,11 @@ def run_grpo_moe(
     lora_rank: int = 32,
     router_lora_rank: int = 8,
     expert_lora_rank: int = 0,
+    gpu_base_fp8_experts: bool = False,
     lm_head_chunk_size: int = 1024,
     dapo_dynamic_sampling: bool = False,
     dapo_oversample_factor: float = 1.5,
+    dapo_oversample_prompts: int = 0,
     dapo_max_resample_rounds: int = 1,
     prompts_file: str = "",
     ckpt_dir: str = "/data/checkpoints",
@@ -231,6 +233,8 @@ def run_grpo_moe(
         str(lm_head_chunk_size),
         "--dapo-oversample-factor",
         str(dapo_oversample_factor),
+        "--dapo-oversample-prompts",
+        str(dapo_oversample_prompts),
         "--dapo-max-resample-rounds",
         str(dapo_max_resample_rounds),
         "--out-dir",
@@ -238,6 +242,8 @@ def run_grpo_moe(
         "--save-lora-path",
         f"{ckpt_dir}/{slug}_{mode}_s{seed}.pt",
     ]
+    if gpu_base_fp8_experts:
+        cmd.append("--gpu-base-fp8-experts")
     if dapo_dynamic_sampling:
         cmd.append("--dapo-dynamic-sampling")
     if adaptive_ppo_epochs:
@@ -413,9 +419,11 @@ def main(
     lora_rank: int = 32,
     router_lora_rank: int = 8,
     expert_lora_rank: int = 0,
+    gpu_base_fp8_experts: bool = False,
     lm_head_chunk_size: int = 1024,
     dapo_dynamic_sampling: bool = False,
     dapo_oversample_factor: float = 1.5,
+    dapo_oversample_prompts: int = 0,
     dapo_max_resample_rounds: int = 1,
     prompts_file: str = "",
     ckpt_dir: str = "/data/checkpoints",
@@ -494,9 +502,11 @@ def main(
             lora_rank=lora_rank,
             router_lora_rank=router_lora_rank,
             expert_lora_rank=expert_lora_rank,
+            gpu_base_fp8_experts=gpu_base_fp8_experts,
             lm_head_chunk_size=lm_head_chunk_size,
             dapo_dynamic_sampling=dapo_dynamic_sampling,
             dapo_oversample_factor=dapo_oversample_factor,
+            dapo_oversample_prompts=dapo_oversample_prompts,
             dapo_max_resample_rounds=dapo_max_resample_rounds,
             prompts_file=remote_prompts,
             ckpt_dir=ckpt_dir,
