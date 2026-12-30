@@ -16,6 +16,7 @@ This repo ports the dense [bitwise-flashrl](https://github.com/Bl4ckd09/bitwise-
 8. **Matched 2x2 ablation at 2048 tokens (`exp=0`, `lr=5e-5`, 4 PPO epochs) isolates both effects: GSPO lifts standard FP8 from 36.7% to 75.3% (+38.7 pts), while `bitwise_fp8` (`KL=0.0`) rescues token PPO from 36.7% to 68.0% (+31.3 pts) and reaches 72.7% +/- 5.8% across 3 seeds on MATH-500 (`76.7 / 75.3 / 66.0%`) plus 91.6% +/- 2.7% on external GSM8K (`94.0 / 92.0 / 88.7%`) at 29.0 GiB model VRAM.** Under the earlier 1024-token off-policy stress test (`lr=8e-5`), `fp8_tis`, `fp8_rr`, and unclipped `bitwise_fp8` all collapsed to 0.0%, while 3-seed `bitwise_fp8` + GSPO averaged 57.8% +/- 13.1% (0/3 collapses).
 9. **H200 Amdahl profiling ruled out custom FP8 backward kernels and unlocked a 3.46x rollout speedup plus 11.0 GiB lower peak HBM.** Profiling `bitwise_fp8` on 1x H200 showed MoE FP8-to-BF16 dequant is only 1.6% of 1-epoch E2E (4.7% of 4-epoch GSPO), while BS=8 rollout took 63.1% to 87.3% and unchunked `lm_head` + `log_softmax` added 17.4 GiB of peak HBM. Raising rollout batch size to 48 sequences with DAPO zero-variance filtering (`41.3%` filtered) and 1024-token chunked `lm_head` lifted rollout throughput from `776.5` to `2,690.5 tok/s` (`3,335 tok/s` peak), cut peak HBM from `54.2` to `43.2 GiB`, preserved exact `kl_k3 = 0.0`, and reached `74.0%` fair BF16 MATH-500 (`111/150`) in 10 steps (`s42`).
 10. **Direct low-rank FP8 expert LoRA (`dA/dB` without dense `dW`) unlocked all 6,144 experts (`315M` params) inside zero-copy `bitwise_fp8` at `45.8 GiB` peak HBM (fits on 1x 80 GB H100), hitting `76.7%` fair BF16 MATH-500 (`115/150`) in 10 steps with exact `kl_k3 = 0.0`.** Adding pre-step adaptive GSPO epoch early-stopping (`target_kl=0.004`, `lr=5e-5`) cut optimizer epochs by 20% (`3.2/4`) and E2E wall time by 9.1% (`14.0` vs `15.4 min`, `3,137.3 tok/s` mean rollout) while holding `74.7%` (`112/150`).
+11. **Hard external BF16 eval (`AIME24`, `AIME25`, `AMC23`, `OlympiadBench`, `n=200`, 0 overlap with MATH-500 train) confirms gains survive 4x longer budgets (`8,192` tokens).** Base `Qwen3-30B-A3B` still truncates `99.5%` of chains at `8,192` tokens (`19.5%`, `39/200`), whereas our 2048-token RL checkpoints reach `33.0%` (`66/200`, `exp8_direct_fp8_gspo`, `72.5%` on AMC23) and `31.5%` (`63/200`, `exp0_bitwise_fp8_gspo`, `30.0%` on AIME25, `6.5%` truncation, 3.6x shorter chains) vs `30.5%` (`61/200`) for `exp0_std_fp8_gspo`.
 
 ## Phase 1 Static Mismatch, Batch Invariance, and 48-Layer Routing Flips
 
@@ -193,6 +194,20 @@ Pairing direct FP8 expert LoRA with pre-step adaptive GSPO epoch early-stopping 
 
 Unfreezing all 6,144 experts inside zero-copy `bitwise_fp8` lifted 10-step accuracy from 74.0% (`exp=0`, `43.2 GiB`) to 76.7% (`exp=8`, `45.8 GiB`) while cutting average eval length from 1,186 to 914 tokens. Pre-step adaptive early stopping at `lr=5e-5` saved 20% of optimizer epochs (`3.2/4`) and 9.1% E2E wall time (`74.7%`), whereas `lr=1e-4` on 315M expert LoRA params overshot the trust region in a single update (`|log s_i| = 0.0309`) and collapsed to 5.3%.
 
+## Hard External Competition Eval (AIME24/25, AMC23, OlympiadBench)
+
+To test whether 2048-token RL gains transfer beyond MATH-500 and survive 4x longer generation caps, `scripts/eval_moe_bf16.py` scored Base `Qwen3-30B-A3B` alongside `exp0_std_fp8_gspo`, `exp0_bitwise_fp8_gspo`, and `exp8_direct_fp8_gspo` (`s42`) in deterministic BF16 across `200` external competition problems (`30` AIME24, `30` AIME25, `40` AMC23, `100` single-answer OlympiadBench, `0/200` overlap with MATH-500 train) at `2048`, `4096`, and `8192` token caps with numeric/symbolic equivalence (`math_answers_equiv`):
+
+| Benchmark (`max_tokens=8192`, BF16) | Base `Qwen3-30B-A3B` | `exp0_std_fp8_gspo` (90 GiB) | `exp0_bitwise_fp8_gspo` (29 GiB) | `exp8_direct_fp8_gspo` (46 GiB) |
+|---|---:|---:|---:|---:|
+| AIME 2024 (`n=30`) | 20.0% (6/30, 100% trunc) | 30.0% (9/30, +5/-2) | 30.0% (9/30, +5/-2, 13% trunc) | 30.0% (9/30, +4/-1) |
+| AIME 2025 (`n=30`) | 10.0% (3/30, 100% trunc) | 20.0% (6/30, +5/-2) | 30.0% (9/30, +6/-0, 0% trunc) | 23.3% (7/30, +4/-0) |
+| AMC 2023 (`n=40`) | 57.5% (23/40, 98% trunc) | 57.5% (23/40, +5/-5) | 65.0% (26/40, +8/-5, 0% trunc) | 72.5% (29/40, +9/-3, 2% trunc) |
+| OlympiadBench (`n=100`) | 7.0% (7/100, 100% trunc) | 23.0% (23/100, +18/-2) | 19.0% (19/100, +13/-1, 9% trunc) | 21.0% (21/100, +17/-3) |
+| Total (`n=200`, 0 overlap) | 19.5% (39/200, 8,153 tok) | 30.5% (61/200, 4,095 tok) | 31.5% (63/200, 2,265 tok) | 33.0% (66/200, 3,802 tok) |
+
+Even with an `8,192`-token budget, Base `Qwen3-30B-A3B` still truncates `98-100%` of chains. The 2048-token RL checkpoints cut `8,192`-token truncation to `6.5%` (`exp0_bitwise_fp8_gspo`) and `21.5%` (`exp8_direct_fp8_gspo`), adding `+24` to `+27` net solved problems while using `2.1x` to `3.6x` fewer tokens. This evaluation uses single-seed (`s42`) checkpoints, so per-benchmark differences between trained models should be read as directional.
+
 ## Reproducing
 
 Run CPU unit tests locally:
@@ -227,6 +242,8 @@ modal-pick run modal_app.py --train-grpo --grpo-mode bitwise_fp8 --loss-type gsp
   --expert-lora-rank 8 --max-tokens 2048 --lm-head-chunk-size 1024 \
   --dapo-dynamic-sampling --adaptive-ppo-epochs --target-kl 0.004 --eval-samples 0
 modal-pick run modal_app.py --eval-bf16 --eval-samples 150 --max-tokens 2048
+modal-pick run modal_app.py --eval-bf16 --eval-datasets aime24,aime25,amc23,olympiadbench \
+  --eval-max-tokens-list 2048,4096,8192 --eval-samples 100 --ckpt-dir /data/checkpoints_hard_eval
 modal-pick run modal_app.py --profile-fp8-step
 modal-pick run modal_app.py --verify-direct-fp8-lora
 modal-pick run modal_app.py --bench-speedup
@@ -249,7 +266,7 @@ python3 scripts/plot_results.py
 - `scripts/verify_bitwise_moe.py`: Phase 2 BF16 `KL = 0.0`, `0.0%` flip, and backward gradient verifier
 - `scripts/verify_bitwise_fp8_moe.py`: Phase 2 FP8 `KL = 0.0` and per-layer routing flip diagnostic
 - `scripts/train_grpo_moe.py`: Single-H200 LoRA GRPO loop with zero-copy BF16/FP8, co-resident HBM, and live FP8 sync
-- `scripts/eval_moe_bf16.py`: Single-load deterministic BF16 evaluator for MATH-500 and external GSM8K across base + saved LoRA checkpoints
+- `scripts/eval_moe_bf16.py`: Single-load deterministic BF16 evaluator for MATH-500, GSM8K, AIME24/25, AMC23, and OlympiadBench across base + saved LoRA checkpoints with paired deltas, truncation stats, and train-overlap audit
 - `scripts/bench_moe_speedup.py`: Grouped-GEMM backward + packed batching microbenchmark and 48-layer speedup check
 - `scripts/verify_expert_lora.py`: Numerical check of grouped-GEMM `grad_w13`/`grad_w2` and vLLM FP8 expert layout inspector
 - `scripts/plot_results.py`: Generates all 6 charts under `results/charts/`
