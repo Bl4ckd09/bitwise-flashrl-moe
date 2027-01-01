@@ -5,8 +5,8 @@ import re
 from typing import Sequence
 
 
-def extract_boxed(text: str) -> str | None:
-    """Extract the last \\boxed{...} expression, supporting nested braces."""
+def extract_last_boxed(text: str) -> str | None:
+    """Return stripped contents of the last \\boxed{...}, or None if absent or unclosed."""
     idx = text.rfind("\\boxed{")
     if idx != -1:
         start = idx + len("\\boxed{")
@@ -21,6 +21,14 @@ def extract_boxed(text: str) -> str | None:
             pos += 1
         if depth == 0:
             return text[start : pos - 1].strip()
+    return None
+
+
+def extract_boxed(text: str) -> str | None:
+    """Extract an answer for scoring, allowing the GSM8K fallback."""
+    boxed = extract_last_boxed(text)
+    if boxed is not None:
+        return boxed
 
     # Fallback for GSM8K "#### <answer>" format
     m = re.findall(r"####\s*([^\n]+)", text)
@@ -29,19 +37,45 @@ def extract_boxed(text: str) -> str | None:
     return None
 
 
+_INTEGER = r"[+-]?(?:\d+|[1-9]\d{0,2}(?:,\d{3})+)"
+_SCALAR = re.compile(rf"{_INTEGER}(?:\.\d+)?(?:\\?%|\\pi)?")
+_TEX_FRACTION = re.compile(rf"\\d?frac\{{({_INTEGER})\}}\{{({_INTEGER})\}}")
+_FRACTION = re.compile(rf"{_INTEGER}/{_INTEGER}")
+
+
+def _normalize_numbers(s: str) -> str:
+    # Split at spaced commas before compacting TeX whitespace. A comma in
+    # a tuple or another composite expression must never disappear.
+    parts = [
+        re.sub(r"(?<!\d) | (?!\d)", "", part)
+        for part in re.split(r" , ?|, ", s)
+    ]
+    if all(_SCALAR.fullmatch(part) for part in parts):
+        numbers = [part.replace(",", "") for part in parts]
+        joined = ",".join(numbers)
+        # Gold can be normalized twice. Preserve the list boundary if a
+        # second pass could mistake the result for a grouped number.
+        return ", ".join(numbers) if _SCALAR.fullmatch(joined) else joined
+
+    compact = ",".join(parts)
+    frac = _TEX_FRACTION.fullmatch(compact)
+    if not frac and not _FRACTION.fullmatch(compact):
+        return compact
+    if len(parts) > 1:
+        return ", ".join(parts)
+    if frac:
+        compact = f"{frac[1]}/{frac[2]}"
+    return compact.replace(",", "")
+
+
 def normalize_answer(ans: str | None) -> str:
     if ans is None:
         return ""
-    s = ans.strip()
-    s = s.replace("$", "").replace(",", "").replace(" ", "")
-    s = s.rstrip(".")
+    s = ans.replace("$", "").strip().rstrip(".").strip()
     # Strip outer \text{...}
     if s.startswith("\\text{") and s.endswith("}"):
         s = s[len("\\text{") : -1]
-    # Normalize \frac{a}{b} -> a/b
-    frac = re.fullmatch(r"\\d?frac\{(-?\d+)\}\{(-?\d+)\}", s)
-    if frac:
-        s = f"{frac.group(1)}/{frac.group(2)}"
+    s = _normalize_numbers(" ".join(s.split()))
     # Normalize integer-valued decimals like "66.0" -> "66"
     if re.fullmatch(r"-?\d+\.0+", s):
         s = s.split(".", 1)[0]
