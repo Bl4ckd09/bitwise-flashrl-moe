@@ -17,6 +17,7 @@ from pathlib import Path
 import random
 import time
 
+from bitwise_flashrl_moe.generation import checked_generate
 from bitwise_flashrl_moe.grpo import (
     chunked_lm_head_logprobs,
     compute_group_advantages,
@@ -86,12 +87,12 @@ def evaluate_heldout(llm, eval_rows: list[dict[str, str]], max_tokens: int, seed
     t0 = time.perf_counter()
     prompts = [r["prompt"] for r in eval_rows]
     golds = [r["answer"] for r in eval_rows]
-    sp = SamplingParams(temperature=0.0, max_tokens=max_tokens, seed=seed)
-    outputs = llm.generate(prompts, sp)
+    sp = SamplingParams(n=1, temperature=0.0, max_tokens=max_tokens, seed=seed)
+    outputs = checked_generate(llm, prompts, sp)
     correct = 0
     boxed = 0
     total_tokens = 0
-    for out, gold in zip(outputs, golds):
+    for out, gold in zip(outputs, golds, strict=True):
         seq = out.outputs[0]
         total_tokens += len(seq.token_ids)
         if extract_boxed(seq.text) is not None:
@@ -541,12 +542,12 @@ def main() -> None:
                 logprobs=1,
             )
             t_gen0 = time.perf_counter()
-            outputs = llm.generate(prompts, sampling)
+            outputs = checked_generate(llm, prompts, sampling)
             gen_sec = time.perf_counter() - t_gen0
 
             groups = []
             gen_tokens = 0
-            for out, gold in zip(outputs, golds):
+            for out, gold in zip(outputs, golds, strict=True):
                 prompt_ids = list(out.prompt_token_ids)
                 g_trajs = []
                 g_rewards = []
