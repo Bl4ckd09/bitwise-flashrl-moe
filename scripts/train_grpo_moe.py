@@ -21,7 +21,7 @@ from bitwise_flashrl_moe.generation import checked_generate
 from bitwise_flashrl_moe.grpo import (
     chunked_lm_head_logprobs,
     compute_group_advantages,
-    extract_boxed,
+    extract_last_boxed,
     filter_active_prompt_groups,
     grpo_tis_loss_torch,
     gspo_loss_torch,
@@ -95,7 +95,7 @@ def evaluate_heldout(llm, eval_rows: list[dict[str, str]], max_tokens: int, seed
     for out, gold in zip(outputs, golds, strict=True):
         seq = out.outputs[0]
         total_tokens += len(seq.token_ids)
-        if extract_boxed(seq.text) is not None:
+        if extract_last_boxed(seq.text):
             boxed += 1
         if math_reward(seq.text, gold, format_bonus=0.0) >= 1.0:
             correct += 1
@@ -555,7 +555,7 @@ def main() -> None:
                 for seq in out.outputs:
                     gen_ids = list(seq.token_ids)
                     gen_tokens += len(gen_ids)
-                    if extract_boxed(seq.text) is not None:
+                    if extract_last_boxed(seq.text):
                         g_boxed += 1
                     g_rewards.append(math_reward(seq.text, gold, format_bonus=args.format_bonus))
                     roll_lps = (

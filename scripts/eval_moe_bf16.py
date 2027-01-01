@@ -16,7 +16,7 @@ import statistics
 import time
 
 from bitwise_flashrl_moe.generation import checked_generate
-from bitwise_flashrl_moe.grpo import extract_boxed, math_answers_equiv, normalize_answer
+from bitwise_flashrl_moe.grpo import extract_boxed, extract_last_boxed, math_answers_equiv, normalize_answer
 
 EVAL_DATASETS = ("math500", "gsm8k", "aime24", "aime25", "amc23", "olympiadbench")
 _PROMPT_PREFIX = "Solve step by step and end with \\boxed{answer}: "
@@ -213,7 +213,7 @@ def evaluate_heldout(llm, eval_rows: list[dict[str, str]], max_tokens: int, seed
         if ntok >= max_tokens:
             truncated_count += 1
         pred = extract_boxed(seq.text)
-        if pred is not None:
+        if extract_last_boxed(seq.text):
             boxed += 1
         ok = math_answers_equiv(pred, gold)
         per_item_correct.append(ok)
