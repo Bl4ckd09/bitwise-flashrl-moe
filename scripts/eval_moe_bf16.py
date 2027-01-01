@@ -22,8 +22,37 @@ EVAL_DATASETS = ("math500", "gsm8k", "aime24", "aime25", "amc23", "olympiadbench
 _PROMPT_PREFIX = "Solve step by step and end with \\boxed{answer}: "
 
 
+def _check_pair(base, a, b, rank, name, *, expert=False):
+    """Require B @ A to match every base dimension without broadcasting."""
+    import torch
+
+    ndim = 3 if expert else 2
+    if not all(isinstance(t, torch.Tensor) and t.ndim == ndim for t in (base, a, b)):
+        raise ValueError(f"Missing or invalid LoRA tensors for {name}")
+    if rank is None:
+        rank = a.shape[-2]
+    *batch, rows, cols = base.shape
+    if (
+        min(rows, cols, rank, *batch) <= 0
+        or a.shape != (*batch, rank, cols)
+        or b.shape != (*batch, rows, rank)
+    ):
+        raise ValueError(
+            f"Incompatible LoRA dimensions for {name}: rank={rank}, "
+            f"base={tuple(base.shape)}, A={tuple(a.shape)}, B={tuple(b.shape)}"
+        )
+
+
+def _rank(ckpt, key):
+    rank = ckpt.get(key, 0 if key == "expert_lora_rank" else None)
+    if type(rank) is not int or rank < 0:
+        raise ValueError(f"Invalid {key}: {rank!r}")
+    return rank
+
+
 def merge_lora_delta(base, lora_A, lora_B, scale: float):
     """W = W_base + (alpha/r) * (B @ A)."""
+    _check_pair(base, lora_A, lora_B, None, "linear")
     return base + (lora_B @ lora_A) * scale
 
 
@@ -265,18 +294,27 @@ def _lora_keys(hf_name: str) -> tuple[str, str, str]:
 def merged_weights_from_ckpt(base_snap: dict, ckpt: dict) -> list[tuple[str, object]]:
     sd = ckpt["state_dict"]
     alpha = float(ckpt["lora_alpha"])
-    attn_rank = int(ckpt["lora_rank"])
-    router_rank = int(ckpt["router_lora_rank"])
+    ranks = {"attn": _rank(ckpt, "lora_rank"), "router": _rank(ckpt, "router_lora_rank")}
+    unmatched = {kind for kind, rank in ranks.items() if rank}
+    expected = set()
     weights = []
     for name, base in base_snap.items():
         a_key, b_key, kind = _lora_keys(name)
-        rank = router_rank if kind == "router" else attn_rank
-        if rank > 0 and a_key in sd and b_key in sd:
+        rank = ranks[kind]
+        if rank > 0:
+            _check_pair(base, sd.get(a_key), sd.get(b_key), rank, name)
+            unmatched.discard(kind)
+            expected.update((a_key, b_key))
             scale = alpha / float(rank)
             merged = merge_lora_delta(base.float(), sd[a_key].float().cpu(), sd[b_key].float().cpu(), scale)
             weights.append((name, merged.to(dtype=base.dtype)))
         else:
             weights.append((name, base))
+    if unmatched:
+        raise ValueError(f"No base weights for enabled LoRA targets: {sorted(unmatched)}")
+    unexpected = {k for k in sd if ".expert_lora_" not in k} - expected
+    if unexpected:
+        raise ValueError(f"Unexpected LoRA tensor: {min(unexpected)}")
     return weights
 
 
@@ -297,12 +335,27 @@ def snapshot_base_experts(vllm_model) -> list[tuple[object, object]]:
 def apply_weights(llm, weights: list[tuple[str, object]], base_experts=None, ckpt: dict | None = None) -> None:
     import torch
 
+    # Check both expert projections in all layers before even loading attention.
+    exp_rank = _rank(ckpt, "expert_lora_rank") if ckpt is not None else 0
+    sd = ckpt["state_dict"] if ckpt is not None else {}
+    expected = set()
+    if exp_rank:
+        if not base_experts:
+            raise ValueError("Missing base expert snapshot")
+        for i, (w13, w2) in enumerate(base_experts):
+            for suffix, base in (("13", w13), ("2", w2)):
+                stem = f"layers.{i}.expert_lora_"
+                a, b = stem + "A" + suffix, stem + "B" + suffix
+                _check_pair(base, sd.get(a), sd.get(b), exp_rank, a, expert=True)
+                expected.update((a, b))
+    unexpected = {k for k in sd if ".expert_lora_" in k} - expected
+    if unexpected:
+        raise ValueError(f"Unexpected expert tensor: {min(unexpected)}")
+
     def _reload(vllm_model):
         vllm_model.load_weights(weights)
         if base_experts is not None:
-            exp_rank = int(ckpt.get("expert_lora_rank", 0)) if ckpt is not None else 0
             exp_scale = (2.0 * max(exp_rank, 1)) / float(exp_rank) if exp_rank > 0 else 0.0
-            sd = ckpt["state_dict"] if ckpt is not None else {}
             with torch.no_grad():
                 for i, (w13_cpu, w2_cpu) in enumerate(base_experts):
                     routed = vllm_model.model.layers[i].mlp.experts.routed_experts
@@ -311,7 +364,7 @@ def apply_weights(llm, weights: list[tuple[str, object]], base_experts=None, ckp
                     b13_k = f"layers.{i}.expert_lora_B13"
                     a2_k = f"layers.{i}.expert_lora_A2"
                     b2_k = f"layers.{i}.expert_lora_B2"
-                    if exp_rank > 0 and a13_k in sd and b13_k in sd:
+                    if exp_rank > 0:
                         w13_g = w13_cpu.to(dev, non_blocking=True)
                         a13 = sd[a13_k].to(dev, dtype=w13_g.dtype, non_blocking=True)
                         b13 = sd[b13_k].to(dev, dtype=w13_g.dtype, non_blocking=True)
@@ -320,7 +373,7 @@ def apply_weights(llm, weights: list[tuple[str, object]], base_experts=None, ckp
                     else:
                         routed.w13_weight.data.copy_(w13_cpu, non_blocking=True)
 
-                    if exp_rank > 0 and a2_k in sd and b2_k in sd:
+                    if exp_rank > 0:
                         w2_g = w2_cpu.to(dev, non_blocking=True)
                         a2 = sd[a2_k].to(dev, dtype=w2_g.dtype, non_blocking=True)
                         b2 = sd[b2_k].to(dev, dtype=w2_g.dtype, non_blocking=True)
@@ -398,7 +451,7 @@ def main() -> None:
     has_expert_lora = False
     for path in ckpt_paths:
         meta = torch.load(path, map_location="cpu", weights_only=False)
-        if int(meta.get("expert_lora_rank", 0)) > 0:
+        if _rank(meta, "expert_lora_rank") > 0:
             has_expert_lora = True
             break
 
