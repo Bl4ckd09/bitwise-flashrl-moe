@@ -15,6 +15,7 @@ import re
 import statistics
 import time
 
+from bitwise_flashrl_moe.generation import checked_generate
 from bitwise_flashrl_moe.grpo import extract_boxed, math_answers_equiv, normalize_answer
 
 EVAL_DATASETS = ("math500", "gsm8k", "aime24", "aime25", "amc23", "olympiadbench")
@@ -169,14 +170,14 @@ def evaluate_heldout(llm, eval_rows: list[dict[str, str]], max_tokens: int, seed
     t0 = time.perf_counter()
     prompts = [r["prompt"] for r in eval_rows]
     golds = [r["answer"] for r in eval_rows]
-    sp = SamplingParams(temperature=0.0, max_tokens=max_tokens, seed=seed)
-    outputs = llm.generate(prompts, sp)
+    sp = SamplingParams(n=1, temperature=0.0, max_tokens=max_tokens, seed=seed)
+    outputs = checked_generate(llm, prompts, sp)
     correct = 0
     boxed = 0
     truncated_count = 0
     total_tokens = 0
     per_item_correct: list[bool] = []
-    for out, gold in zip(outputs, golds):
+    for out, gold in zip(outputs, golds, strict=True):
         seq = out.outputs[0]
         ntok = len(seq.token_ids)
         total_tokens += ntok
