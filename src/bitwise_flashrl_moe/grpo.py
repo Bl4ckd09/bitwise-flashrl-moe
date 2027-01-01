@@ -44,28 +44,36 @@ _FRACTION = re.compile(rf"{_INTEGER}/{_INTEGER}")
 
 
 def _normalize_numbers(s: str) -> str:
+    # In these unbraced TeX commands each digit is a separate argument.
+    s = re.sub(r"(\\(?:d?frac|binom)) *([0-9]) +([0-9])", r"\1\2\3", s)
     # Split at spaced commas before compacting TeX whitespace. A comma in
     # a tuple or another composite expression must never disappear.
     parts = [
         re.sub(r"(?<!\d) | (?!\d)", "", part)
         for part in re.split(r" , ?|, ", s)
     ]
-    if all(_SCALAR.fullmatch(part) for part in parts):
-        numbers = [part.replace(",", "") for part in parts]
-        joined = ",".join(numbers)
-        # Gold can be normalized twice. Preserve the list boundary if a
-        # second pass could mistake the result for a grouped number.
-        return ", ".join(numbers) if _SCALAR.fullmatch(joined) else joined
-
+    # Normalize each scalar even when another list item is a fraction or
+    # variable. Within brackets a comma can instead delimit coordinates.
+    depth = 0
+    for i, part in enumerate(parts):
+        if depth == 0:
+            frac = _TEX_FRACTION.fullmatch(part)
+            if frac:
+                part = f"{frac[1]}/{frac[2]}"
+            if _SCALAR.fullmatch(part) or _FRACTION.fullmatch(part):
+                parts[i] = part.replace(",", "")
+                continue
+        # TeX permits an invisible delimiter on either side of a group.
+        for c in part.replace(r"\left.", "(").replace(r"\right.", ")"):
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth = max(0, depth - 1)
     compact = ",".join(parts)
-    frac = _TEX_FRACTION.fullmatch(compact)
-    if not frac and not _FRACTION.fullmatch(compact):
-        return compact
-    if len(parts) > 1:
+    # Do not let a second normalization pass turn a spaced list into a scalar.
+    if len(parts) > 1 and any(p.fullmatch(compact) for p in (_SCALAR, _FRACTION, _TEX_FRACTION)):
         return ", ".join(parts)
-    if frac:
-        compact = f"{frac[1]}/{frac[2]}"
-    return compact.replace(",", "")
+    return compact
 
 
 def normalize_answer(ans: str | None) -> str:
@@ -73,8 +81,18 @@ def normalize_answer(ans: str | None) -> str:
         return ""
     s = ans.replace("$", "").strip().rstrip(".").strip()
     # Strip outer \text{...}
-    if s.startswith("\\text{") and s.endswith("}"):
-        s = s[len("\\text{") : -1]
+    s = re.sub(r"\\text\s+\{", r"\\text{", s)
+    if s.startswith(r"\text{") and s.endswith("}"):
+        depth = 0
+        for i, c in enumerate(s):
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    if i == len(s) - 1:
+                        s = s[len(r"\text{"):-1]
+                    break
     s = _normalize_numbers(" ".join(s.split()))
     # Normalize integer-valued decimals like "66.0" -> "66"
     if re.fullmatch(r"-?\d+\.0+", s):
